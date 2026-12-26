@@ -89,6 +89,7 @@ describe('desktop package-set selection', () => {
       'package/lib/index.js',
       'package/lib/cli.js',
       'package/cordis.patch.yml',
+      'package/project-overlay.yml',
     ]
     expect(() => {
       assertDesktopHostPackageFiles(files)
@@ -98,6 +99,9 @@ describe('desktop package-set selection', () => {
       assertDesktopHostPackageFiles(files.slice(1))
     }).toThrow(/lib\/index\.js/u)
     expect(() => { assertDesktopHostPackageFiles(files.slice(0, 1)) }).toThrow(/lib\/cli\.js/u)
+    expect(() => {
+      assertDesktopHostPackageFiles(files.filter(file => !file.endsWith('project-overlay.yml')))
+    }).toThrow(/project-overlay\.yml/u)
   })
 })
 

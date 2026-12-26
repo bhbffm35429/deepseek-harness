@@ -20,3 +20,15 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
     lock: join(dshHome, 'profiles', 'desktop', 'lock'),
   }
 }
+
+/**
+ * Resolve the Desktop-owned state paths for an explicitly located profile, such as a project profile.
+ * @param profileDir - Profile directory owned by this Desktop shell.
+ * @returns the profile directory and its recovery lock path.
+ */
+export function desktopPathsForProfile(profileDir: string): DesktopPaths {
+  return {
+    profile: profileDir,
+    lock: join(profileDir, 'lock'),
+  }
+}

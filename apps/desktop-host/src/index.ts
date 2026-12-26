@@ -20,6 +20,7 @@ import { installPlatformSessionPublisher } from './platform-session.ts'
 import { installOperationDiagnostics } from './operation-diagnostics.ts'
 import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication.ts'
 import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
+import { ensureProjectWorkspace, projectOverlayPath, projectWorkspaceTitle, readProjectHostScope } from './project-host.ts'
 
 async function main(): Promise<void> {
   const runId = randomUUID() as PluginOperationRunId
@@ -52,6 +53,7 @@ async function main(): Promise<void> {
   if (receiverPath !== undefined && !isAbsolute(receiverPath)) throw new Error('--frame-receiver-path must be absolute')
   // Set before the launch-environment snapshot and profile evaluation; empty means the payload sits beside the runtime directory.
   process.env.DSH_PRIMARY_RUNTIME = process.argv[4] || join(runtimeDir, '..', 'runtime', 'primary-runtime')
+  const project = readProjectHostScope()
   const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
   const profile = loadProfileDirectory('dsh', projectDir, installAnchor)
   reportSkippedBundles('dsh', profile)
@@ -59,7 +61,7 @@ async function main(): Promise<void> {
     environment: loadLayeredEnv('dsh'),
     profile: 'desktop',
     resolvedProfile: { profile, installAnchor },
-    patchFiles: [],
+    patchFiles: project === undefined ? [] : [projectOverlayPath()],
     args: ['--no-open', '--host', '127.0.0.1', '--port', '0'],
     ...(pnpm === undefined ? {} : {
       packageManager: {
@@ -156,6 +158,15 @@ async function main(): Promise<void> {
   const { ctx } = await application
   const canPublish = (): boolean => stopping === undefined && process.connected && !authentication.signal.aborted
   if (!canPublish()) return
+  if (project !== undefined) {
+    const registry = ctx.get('workspaceRegistry')
+    if (registry === undefined) {
+      throw /* plain-error: A project Host requires the official Web composition that provides the workspace registry. */ new Error(
+        'project Host requires the workspaceRegistry service',
+      )
+    }
+    await ensureProjectWorkspace(registry, project.root, projectWorkspaceTitle(project))
+  }
   ctx.effect(() => () => {
     authentication.signal.removeEventListener('abort', onAuthenticationEnd)
     authentication.dispose()

@@ -9,6 +9,8 @@ import type { DesktopLocale } from '../src/locale.ts'
 import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
 import type { WelcomeOperations } from '../src/welcome-api.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
+import { PROJECT_WELCOME_IPC } from '../src/project-welcome-api.ts'
+import { pathToFileURL } from 'node:url'
 
 const state = vi.hoisted(() => ({
   appListeners: new Map<string, (...args: unknown[]) => void>(),
@@ -46,6 +48,7 @@ const state = vi.hoisted(() => ({
   menu: vi.fn(),
   operations: undefined as WelcomeOperations | undefined,
   nativeTheme: { themeSource: 'system', shouldUseDarkColors: false, on: vi.fn(), removeListener: vi.fn() },
+  mainWindow: undefined as undefined | { webContents: { mainFrame: { url: string }; send: ReturnType<typeof vi.fn> } },
 }))
 
 vi.mock('../src/crash-report.ts', async importOriginal => ({
@@ -75,10 +78,11 @@ vi.mock('electron', () => ({
   },
   powerMonitor: { on: vi.fn(), off: vi.fn() },
   BrowserWindow: class {
-    constructor(options: BrowserWindowConstructorOptions) { state.windowOptions = options }
+    constructor(options: BrowserWindowConstructorOptions) { state.windowOptions = options; state.mainWindow = this as never }
     private ready: (() => void) | undefined
     webContents = { mainFrame: { url: 'dsh-app://app/' }, setWindowOpenHandler: vi.fn(),
-      on: vi.fn(), once: vi.fn(), send: vi.fn(), openDevTools: state.openDevTools }
+      on: vi.fn(), once: vi.fn(), send: vi.fn(), openDevTools: state.openDevTools,
+      navigationHistory: { clear: vi.fn() } }
     static getAllWindows() { return [] }
     once(name: string, callback: () => void) { if (name === 'ready-to-show') this.ready = callback; return this }
     on(name: string, callback: () => void) {
@@ -92,9 +96,11 @@ vi.mock('electron', () => ({
     moveTop = state.moveTopWorkspace
     hide = vi.fn()
     setBackgroundColor = vi.fn()
+    setTitleBarOverlay = vi.fn()
     show = state.showWorkspace
     showInactive = state.showInactiveWorkspace
     async loadURL(url: string) { state.contents = this.webContents; await state.loadWorkspace(url); this.ready?.() }
+    async loadFile(file: string) { this.webContents.mainFrame.url = pathToFileURL(file).href }
   },
   nativeTheme: state.nativeTheme,
   session: { defaultSession: {
@@ -220,14 +226,18 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
     state.appListeners.get('open-url')!({ preventDefault: vi.fn() }, 'dsh://open')
   }
   await import('../src/main.ts')
+  await vi.waitFor(() => { expect(state.mainWindow?.webContents.mainFrame.url).toContain('project-welcome.html') })
+  await state.handlers.get(PROJECT_WELCOME_IPC.useDefaultDesktop)!({
+    sender: state.mainWindow!.webContents, senderFrame: state.mainWindow!.webContents.mainFrame,
+  })
   await vi.waitFor(() => { expect(state.beforeRead).toHaveBeenCalledOnce() })
   try {
     activate()
-    expect(state.showWorkspace).not.toHaveBeenCalled()
+    expect(state.showWorkspace).toHaveBeenCalledOnce()
     reading.resolve(undefined)
     await vi.waitFor(() => { expect(state.beforeWelcome).toHaveBeenCalledOnce() })
     activate()
-    expect(state.showWorkspace).not.toHaveBeenCalled()
+    expect(state.showWorkspace).toHaveBeenCalledOnce()
   } finally {
     reading.resolve(undefined)
     loading.resolve(undefined)
@@ -235,7 +245,7 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
   await vi.waitFor(() => { expect(state.operations).toBeDefined() })
   expect(state.startHost).toHaveBeenCalledOnce()
   expect(state.loadWorkspace).toHaveBeenCalledExactlyOnceWith('dsh-app://app/')
-  expect(state.showWorkspace).not.toHaveBeenCalled()
+  expect(state.showWorkspace).toHaveBeenCalledOnce()
   state.loadWorkspace.mockClear()
   expect(state.welcomeLocale).toMatchObject({ id: 'zh-CN' })
   expect(await state.operations!.takeNotice()).toBeUndefined()
@@ -280,7 +290,7 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
     state.quit.mockClear()
   }
   expect(state.loadWorkspace).not.toHaveBeenCalled()
-  expect(state.showWorkspace).toHaveBeenCalledOnce()
+  expect(state.showWorkspace).toHaveBeenCalledTimes(2)
   expect(state.moveTopWorkspace).not.toHaveBeenCalled()
   expect(state.focusWorkspace).not.toHaveBeenCalled()
   expect(state.windowOptions).toMatchObject({
@@ -289,7 +299,7 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
   })
   expect(state.closeWelcome).toHaveBeenCalledOnce()
   activate()
-  expect(state.showWorkspace).toHaveBeenCalledTimes(3)
+  expect(state.showWorkspace).toHaveBeenCalledTimes(4)
   expect(state.quit).not.toHaveBeenCalled()
   expect(state.stopHost).not.toHaveBeenCalled()
   const contents = state.contents as { mainFrame: { url: string }; send: ReturnType<typeof vi.fn> }

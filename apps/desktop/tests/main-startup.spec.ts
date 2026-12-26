@@ -4,12 +4,24 @@ import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
 import { WINDOWS_TITLEBAR_HEIGHT } from '../src/windows-layout.ts'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { IpcMainInvokeEvent } from 'electron'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
 import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
 import { WELCOME_IPC } from '../src/welcome-api.ts'
+import { PROJECT_WELCOME_IPC, type ProjectWelcomeBootstrap, type ProjectWelcomeView } from '../src/project-welcome-api.ts'
+import { PROJECT_OPEN_DEADLINE_MS } from '../src/project-operation-deadline.ts'
+import { initializeProject } from '../src/project-initializer.ts'
+import { readProjectManifest } from '../src/project-manifest.ts'
+import {
+  PROJECT_HOST_HOME_ENV,
+  PROJECT_HOST_NAME_ENV,
+  PROJECT_HOST_ROOT_ENV,
+  resolveProjectHostContext,
+} from '../src/project-host-context.ts'
+import { RecentProjectsStore } from '../src/project-recents.ts'
+import { formatDesktopMessage } from '../src/locale.ts'
 import { MANDATORY_IPC } from '../src/mandatory-update-ipc.ts'
 import { DesktopHostFatalError, DesktopHostUncleanExitError } from '../src/host-process.ts'
 import { en, zh } from '../src/locale.ts'
@@ -22,6 +34,9 @@ type InvokeHandler = (event: InvokeEvent, ...args: unknown[]) => unknown
 
 const fileDrag = vi.hoisted(() => ({ dispose: vi.fn<() => Promise<void>>(), install: vi.fn() }))
 vi.mock('../src/file-drag.ts', () => ({ installDesktopFileDrag: () => { fileDrag.install(); return fileDrag.dispose } }))
+
+const projectProfile = vi.hoisted(() => ({ ensure: vi.fn(async (_context: unknown) => {}) }))
+vi.mock('../src/project-profile.ts', () => ({ ensureProjectProfile: projectProfile.ensure }))
 
 const sharedTextures = vi.hoisted(() => ({ reset: vi.fn(async () => {}) }))
 vi.mock('../src/shared-texture/main.ts', () => ({
@@ -43,6 +58,7 @@ vi.mock('../src/crash-report.ts', async importOriginal => ({
 
 const harness = await vi.hoisted(async () => {
   const { EventEmitter } = await import('node:events')
+  const { pathToFileURL } = await import('node:url')
   function deferred() {
     let resolve!: () => void
     let reject!: (error: Error) => void
@@ -66,10 +82,12 @@ const harness = await vi.hoisted(async () => {
   let prepared = deferred()
   let hostStarted = deferred()
   let navigated = deferred()
+  let projectWelcomeLoaded = deferred()
   let dialogShown = deferred()
   let quitCompleted = deferred()
   let policyBlocked = deferred()
   let embeddedPolicy: unknown
+  let desktopProfilePath: string | undefined
   let closeWindowsOnQuit = false
   let updateState: DesktopUpdateState = { phase: 'idle' }
   let platformDisposeDeferred: ReturnType<typeof deferred> | undefined
@@ -105,6 +123,8 @@ const harness = await vi.hoisted(async () => {
       setIgnoreMenuShortcuts: vi.fn(),
       focus: vi.fn(),
       sendInputEvent: vi.fn(),
+      executeJavaScript: vi.fn(async (_code: string, _userGesture?: boolean) => false),
+      navigationHistory: { clear: vi.fn() },
       send: vi.fn((channel: string, state: { policy?: { blocking: boolean } }) => {
         if (channel === 'dsh-desktop:mandatory-state' && state.policy?.blocking) policyBlocked.resolve()
       }),
@@ -142,7 +162,10 @@ const harness = await vi.hoisted(async () => {
     isEnabled() { return this.enabled }
     focused = true
     isFocused() { return this.focused }
-    async loadFile() {}
+    async loadFile(file: string) {
+      this.webContents.mainFrame.url = pathToFileURL(file).href
+      if (file.replaceAll('\\', '/').endsWith('/renderer/project-welcome.html')) projectWelcomeLoaded.resolve()
+    }
     async loadURL(url: string) {
       this.urls.push(url)
       this.webContents.mainFrame.url = url
@@ -241,6 +264,7 @@ const harness = await vi.hoisted(async () => {
     windows, views, hosts, handlers, app, FakeWindow, FakeView, FakeHost, powerMonitor, nativeTheme, analytics,
     trays, FakeTray, backgroundNotice, shellDialog,
     menu, popup, socketHeaders: vi.fn(), connectWelcome: vi.fn(), removeLegacyHostCookies: vi.fn(async () => {}), hostCookies: {},
+    clearStorageData: vi.fn(async () => {}),
     loginShell, readLoginShell, updateCheck, updateDownload, updateInstall,
     platformDispose,
     platformCloseAndWait,
@@ -280,8 +304,11 @@ const harness = await vi.hoisted(async () => {
     }),
     get preparing() { return preparing }, get prepared() { return prepared },
     get hostStarted() { return hostStarted }, get navigated() { return navigated },
+    get projectWelcomeLoaded() { return projectWelcomeLoaded },
     get dialogShown() { return dialogShown }, get quitCompleted() { return quitCompleted },
     get policyBlocked() { return policyBlocked },
+    get desktopProfilePath() { return desktopProfilePath },
+    set desktopProfilePath(value: string | undefined) { desktopProfilePath = value },
     packageChannel: undefined as string | undefined,
     get embeddedPolicy() { return embeddedPolicy },
     set embeddedPolicy(value: unknown) { embeddedPolicy = value },
@@ -315,9 +342,10 @@ const harness = await vi.hoisted(async () => {
       nativeTheme.removeAllListeners()
       nativeTheme.themeSource = 'system'; nativeTheme.shouldUseDarkColors = false
       preparing = deferred(); prepared = deferred(); hostStarted = deferred()
-      navigated = deferred(); dialogShown = deferred(); quitCompleted = deferred()
+      navigated = deferred(); projectWelcomeLoaded = deferred(); dialogShown = deferred(); quitCompleted = deferred()
       policyBlocked = deferred()
       harness.packageChannel = undefined
+      desktopProfilePath = undefined
       embeddedPolicy = undefined
       fileDrag.install.mockReset()
       fileDrag.dispose.mockReset().mockResolvedValue(undefined)
@@ -355,6 +383,7 @@ vi.mock('electron', () => ({
   Menu: { setApplicationMenu: harness.menu.setApplicationMenu, buildFromTemplate: harness.menu },
   session: { defaultSession: {
     on: vi.fn(), cookies: harness.hostCookies,
+    clearStorageData: harness.clearStorageData,
     setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: harness.socketHeaders },
   } },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: harness.protocolHandle },
@@ -382,7 +411,9 @@ vi.mock('../src/login-shell-environment.ts', async importOriginal => ({
   readDesktopLoginShellEnvironment: harness.loginShell,
 }))
 vi.mock('../src/runtime-tree.ts', () => ({ readDesktopRuntime: () => ({ release: { version: '1.0.0' } }) }))
-vi.mock('../src/paths.ts', () => ({ resolveDesktopPaths: () => ({ profile: 'desktop-test-profile' }) }))
+vi.mock('../src/paths.ts', () => ({
+  resolveDesktopPaths: () => ({ profile: harness.desktopProfilePath ?? 'desktop-test-profile' }),
+}))
 vi.mock('../src/project-manager.ts', () => ({
   DesktopProjectManager: class {
     readonly applyRelease = harness.applyRelease
@@ -486,6 +517,11 @@ function invoke(channel: string, origin = channel === DESKTOP_IPC.boot ? 'app' :
   return handler({ senderFrame: { url: `dsh-app://${origin}/index.html` } }, ...args)
 }
 
+async function startDefaultDesktop(): Promise<void> {
+  await harness.projectWelcomeLoaded.promise
+  await invoke(PROJECT_WELCOME_IPC.useDefaultDesktop, 'app')
+}
+
 function applicationMenuItems(): MenuItemConstructorOptions[] {
   const native = [...harness.menu.mock.calls].reverse().map(call => call[0][0]?.submenu)
     .find((submenu): submenu is MenuItemConstructorOptions[] => Array.isArray(submenu))
@@ -507,6 +543,9 @@ beforeEach(() => {
   const userData = mkdtempSync(join(tmpdir(), 'dsh-main-user-data-'))
   onTestFinished(() => { rmSync(userData, { recursive: true, force: true }) })
   harness.app.getPath.mockImplementation(name => name === 'userData' ? userData : join(userData, `desktop-test-${name}`))
+  vi.stubEnv('DSH_HOME', join(userData, 'dsh-home'))
+  projectProfile.ensure.mockReset()
+  projectProfile.ensure.mockResolvedValue(undefined)
   vi.mocked(writeCrashReport).mockResolvedValue(join(harness.app.getPath('logs'), 'crash-test.log'))
   harness.dialog.showMessageBox.mockImplementation((options: { title?: string }) => {
     if (options.title !== en.startupFailed && options.title !== zh.startupFailed) return Promise.resolve({ response: 1 })
@@ -1103,6 +1142,7 @@ describe('desktop main startup', () => {
     const checks: Promise<unknown>[] = []
     try {
       await import('../src/main.ts')
+      await startDefaultDesktop()
       await explained.promise
       expect(harness.hosts).toHaveLength(0)
       expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
@@ -1257,6 +1297,7 @@ describe('desktop main startup', () => {
   it.each(['darwin', 'win32', 'linux'] as const)('limits native titlebar styling to macOS on %s', async (platform) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     expect(window.urls).toEqual(['dsh-app://app/'])
@@ -1282,6 +1323,7 @@ describe('desktop main startup', () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
     harness.nativeTheme.shouldUseDarkColors = dark
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     expect(harness.windows[0]!.options).toMatchObject({ backgroundColor: color })
   })
@@ -1294,8 +1336,11 @@ describe('desktop main startup', () => {
       vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
       harness.nativeTheme.systemDark = systemDark
       await import('../src/main.ts')
+      await startDefaultDesktop()
       await harness.preparing.promise
       const window = harness.windows[0]!
+      // The welcome page has already been shown in this window; only the workspace reveal is pending.
+      window.show.mockClear()
       expect(window.show).not.toHaveBeenCalled()
       harness.prepared.resolve()
       await harness.hostStarted.promise
@@ -1315,6 +1360,7 @@ describe('desktop main startup', () => {
 
   it('tracks effective appearance changes and removes the listener when closed', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     for (const dark of [true, false]) {
@@ -1328,6 +1374,7 @@ describe('desktop main startup', () => {
 
   it('accepts only theme sources from the owned application main frame', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const listener = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.nativeThemeSet)![1]
@@ -1346,6 +1393,7 @@ describe('desktop main startup', () => {
     const { serveWebDocument } = await import('../src/web-document.ts')
     vi.mocked(serveWebDocument).mockResolvedValue(new Response('shell document'))
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const handler = harness.protocolHandle.mock.calls[0]![1]
     const request = new Request('dsh-app://shell/update-dialog.html')
@@ -1357,6 +1405,7 @@ describe('desktop main startup', () => {
   it.each(['darwin', 'win32', 'linux'] as const)('relays the %s fullscreen state on transitions and after each load', async (platform) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const sent = () => window.webContents.send.mock.calls.filter(([channel]) => channel === DESKTOP_IPC.windowFullscreen)
@@ -1380,6 +1429,7 @@ describe('desktop main startup', () => {
   it('restores the Linux window outline state on reload and unmaximize', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     window.maximized = true
@@ -1399,6 +1449,7 @@ describe('desktop main startup', () => {
   it('covers the macOS vibrancy reattach gap with an opaque base while minimized or hidden', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     // Minimizing drops the vibrancy material and paints the theme's opaque fill.
@@ -1430,6 +1481,7 @@ describe('desktop main startup', () => {
   it.each(['win32', 'linux'] as const)('registers no backdrop swap on %s', async (platform) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     window.minimized = true
@@ -1441,6 +1493,7 @@ describe('desktop main startup', () => {
   it('follows confirmed language and primary document palette without trusting other frames', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const listener = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.windowsAppearance)![1]
@@ -1474,6 +1527,7 @@ describe('desktop main startup', () => {
     mkdirSync(directory, { recursive: true })
     writeFileSync(join(directory, 'locale-cache'), 'zh-CN\n')
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const appearance = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.windowsAppearance)![1]
@@ -1494,6 +1548,7 @@ describe('desktop main startup', () => {
   it.each(['win32', 'linux'] as const)('maps %s caption menus to localized native commands and rejects foreign popup requests', async (platform) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
@@ -1553,6 +1608,7 @@ describe('desktop main startup', () => {
   it('declares the macOS application, File, Edit and Window menus', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const describeItem = (item: MenuItemConstructorOptions): string | undefined =>
       item.role ?? (item.type === 'separator' ? 'separator' : item.label)
@@ -1583,6 +1639,7 @@ describe('desktop main startup', () => {
     harness.app.name = '@deepseek-ai/dsh-desktop'
     try {
       await import('../src/main.ts')
+      await startDefaultDesktop()
       await harness.preparing.promise
       const commands = applicationMenuItems().filter(item => item.visible !== false)
       await expect(JSON.stringify(commands, null, 2) + '\n')
@@ -1601,6 +1658,7 @@ describe('desktop main startup', () => {
       .mockImplementation(async () => Response.json({ code: 0, data: { biz_code: 0, biz_data: null } }))
     vi.stubGlobal('fetch', policyFetch)
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -1660,6 +1718,7 @@ describe('desktop main startup', () => {
 
   it.each(['http:', 'https:'] as const)('passes the %s Host cookie explicitly and attaches socket credentials only to the owned application origin and window', async (protocol) => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -1693,6 +1752,7 @@ describe('desktop main startup', () => {
     const failure = new Error('cookie store unavailable')
     harness.removeLegacyHostCookies.mockRejectedValueOnce(failure)
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -1715,6 +1775,7 @@ describe('desktop main startup', () => {
 
   it('enlarges only an active onboarding window and keeps its size after completion', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const listener = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.onboardingActive)![1]
@@ -1737,6 +1798,7 @@ describe('desktop main startup', () => {
 
   it('registers the window-owned directory picker during startup and rejects foreign callers', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const handler = harness.handlers.get(DESKTOP_IPC.directoryPick) as (event: IpcMainInvokeEvent) => Promise<string | null>
@@ -1751,6 +1813,7 @@ describe('desktop main startup', () => {
 
   it('holds boot injections until the Host is ready and rejects foreign boot callers', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const handler = harness.handlers.get(DESKTOP_IPC.boot)!
     await expect(handler({ senderFrame: { url: 'https://other.example/' } })).rejects.toThrow('unowned renderer')
@@ -1770,6 +1833,7 @@ describe('desktop main startup', () => {
   it('retains macOS native editing actions on right-click and only copy for selected read-only text', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const editFlags = { canUndo: true, canRedo: false, canCut: true, canCopy: true, canPaste: true, canSelectAll: true }
@@ -1815,6 +1879,7 @@ describe('desktop main startup', () => {
 
   async function readyForUpdate() {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -1831,13 +1896,15 @@ describe('desktop main startup', () => {
   ] as const)('raises the first workspace only for a Windows installer restart (%s, %j)', async (platform, args, raises) => {
     vi.stubGlobal('process', { ...process, platform, argv: ['desktop', ...args] })
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
+    window.show.mockClear()
     expect(window.moveTop).not.toHaveBeenCalled()
     harness.prepared.resolve()
     await harness.hostStarted.promise
     harness.hosts[0]!.ready.resolve()
-    await window.shown.promise
+    await Promise.resolve(invoke(DESKTOP_IPC.boot))
     expect(window.show).toHaveBeenCalledOnce()
     expect(window.moveTop).toHaveBeenCalledTimes(raises ? 1 : 0)
     expect(window.focus).toHaveBeenCalledTimes(raises ? 1 : 0)
@@ -2149,6 +2216,7 @@ describe('desktop main startup', () => {
   it.each(['hidden', 'minimized', 'destroyed'])('restores only a destroyed welcome window after cancelling quit (%s)', async (state) => {
     vi.stubGlobal('process', { ...process, platform: 'linux' })
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -3107,6 +3175,7 @@ describe('desktop main startup', () => {
 
   it('accepts Web fatal reports only from the primary application frame', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     const frame = { url: 'dsh-app://app/' }
@@ -3127,6 +3196,7 @@ describe('desktop main startup', () => {
 
   it('ignores subresource failures and navigation cancellation but reports a failed main document', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     window.webContents.emit('did-fail-load', {}, -2, 'failed', 'dsh-app://app/image.png', false)
@@ -3140,6 +3210,7 @@ describe('desktop main startup', () => {
 
   it('offers all recovery choices when resources fail before the Host starts', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.reject(new Error('runtime resources missing'))
     await harness.dialogShown.promise
@@ -3150,6 +3221,7 @@ describe('desktop main startup', () => {
 
   it.each(['preload', 'renderer'])('retains the document after a fatal %s failure and reports only the first error', async (kind) => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     if (kind === 'preload') window.webContents.emit('preload-error', {}, 'preload-app.cjs', new Error('preload unavailable'))
@@ -3164,6 +3236,7 @@ describe('desktop main startup', () => {
 
   it('ignores clean renderer exits and exits of a destroyed window', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     window.webContents.emit('render-process-gone', {}, { reason: 'clean-exit' })
@@ -3175,6 +3248,7 @@ describe('desktop main startup', () => {
 
   it('resets shared textures only after a committed cross-document navigation', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const window = harness.windows[0]!
     // A started navigation may still be cancelled or intercepted, and a same-document navigation keeps the document.
@@ -3188,6 +3262,7 @@ describe('desktop main startup', () => {
 
   it('resets shared textures for a new GPU process only after the GPU process exits', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.app.emit('child-process-gone', {}, { type: 'Utility', reason: 'crashed', exitCode: 1 })
     expect(sharedTextures.reset).not.toHaveBeenCalled()
@@ -3200,6 +3275,7 @@ describe('desktop main startup', () => {
     harness.dialog.showMessageBox.mockImplementation(() => { shown.resolve(undefined); return new Promise(() => {}) })
     vi.spyOn(harness.FakeWindow.prototype, 'loadURL').mockRejectedValueOnce(new Error('document missing'))
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await shown.promise
     expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
     expect((harness.dialog.showMessageBox.mock.calls[0]![0] as MessageBoxOptions).detail).toContain('document missing')
@@ -3208,6 +3284,7 @@ describe('desktop main startup', () => {
 
   it('writes operation history under the instance userData instead of the shared logs directory', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -3222,6 +3299,7 @@ describe('desktop main startup', () => {
 
   it('writes the Host\'s own diagnostic into a startup-phase crash report when the Host reports a fatal error before ready', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -3250,6 +3328,7 @@ describe('desktop main startup', () => {
   it('attaches the primary window\'s error-level console output to a running-phase Host crash report', async () => {
     harness.dialog.showMessageBox.mockResolvedValue({ response: 0, checkboxChecked: false })
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -3350,6 +3429,7 @@ describe('desktop main startup', () => {
     })
     harness.dialog.showMessageBox.mockResolvedValue({ response, checkboxChecked: false })
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -3389,6 +3469,7 @@ describe('desktop main startup', () => {
     const read = new Promise<void>((resolve) => { finishRead = resolve })
     harness.loginShell.mockImplementation(async (base) => { await read; return harness.readLoginShell(base) })
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     const boot = invoke(DESKTOP_IPC.boot)
     harness.prepared.resolve()
@@ -3407,11 +3488,13 @@ describe('desktop main startup', () => {
 
   it('prepares recovery offscreen and starts one Host before choosing the first visible window', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     expect(harness.windows).toHaveLength(1)
     const window = harness.windows[0]!
     expect(window.options.show).toBe(false)
-    expect(window.show).not.toHaveBeenCalled()
+    expect(window.show).toHaveBeenCalledOnce()
+    window.show.mockClear()
     expect(window.urls).toEqual(['dsh-app://app/'])
     expect(harness.hosts).toHaveLength(0)
     const retry = invoke(DESKTOP_IPC.boot)
@@ -3440,13 +3523,17 @@ describe('desktop main startup', () => {
     expect(harness.hosts[0]!.start).toHaveBeenCalledExactlyOnceWith()
     expect(harness.windows).toHaveLength(1)
     expect(window.urls).toEqual(['dsh-app://app/'])
+    expect(window.show).toHaveBeenCalledOnce()
   })
 
   it('prepares an independent plugin profile for the unpackaged Host', async () => {
     harness.app.isPackaged = false
     vi.stubEnv('DSH_DESKTOP_DSH_DIR', undefined)
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
+    const window = harness.windows[0]!
+    window.show.mockClear()
     harness.prepared.resolve()
     await harness.hostStarted.promise
     const project = join(harness.app.getAppPath(), '.desktop-build', 'development', 'project')
@@ -3476,6 +3563,7 @@ describe('desktop main startup', () => {
 
   it('keeps startup errors in the existing window without a retry handler', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -3492,7 +3580,10 @@ describe('desktop main startup', () => {
   it('keeps recovery visible when the backend fails during the welcome preference read', async () => {
     const preferences = Promise.withResolvers<Response>()
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
+    const window = harness.windows[0]!
+    window.show.mockClear()
     harness.prepared.resolve()
     await harness.hostStarted.promise
     const host = harness.hosts[0]!
@@ -3508,11 +3599,12 @@ describe('desktop main startup', () => {
     expect(harness.windows[0]!.urls).not.toContain('http://127.0.0.1:3080/')
     const failureDialog = harness.dialog.showMessageBox.mock.calls[0]![0] as { detail: string }
     expect(failureDialog.detail).toContain('backend exited during startup preferences')
-    expect(harness.windows[0]!.show).not.toHaveBeenCalled()
+    expect(window.show).not.toHaveBeenCalled()
   })
 
   it('waits for a pending child to exit on quit without late window navigation', async () => {
     await import('../src/main.ts')
+    await startDefaultDesktop()
     await harness.preparing.promise
     harness.prepared.resolve()
     await harness.hostStarted.promise
@@ -3534,6 +3626,7 @@ describe('desktop main startup', () => {
 
 it.each(['failed', 'expired'] as const)('focuses DSH once when browser authorization becomes %s', async (phase) => {
   await import('../src/main.ts')
+  await startDefaultDesktop()
   await harness.preparing.promise
   harness.prepared.resolve()
   await harness.hostStarted.promise
@@ -3552,6 +3645,7 @@ it.each(['failed', 'expired'] as const)('focuses DSH once when browser authoriza
 
 it.each([['light', false], ['dark', true]] as const)('opens Platform authorization in the effective %s palette', async (theme, shouldUseDarkColors) => {
   await import('../src/main.ts')
+  await startDefaultDesktop()
   await harness.preparing.promise
   harness.prepared.resolve()
   await harness.hostStarted.promise
@@ -3571,6 +3665,7 @@ it.each([['light', false], ['dark', true]] as const)('opens Platform authorizati
 it('disables native product events for a disabled Desktop launch', async () => {
   harness.analyticsEnabled = false
   await import('../src/main.ts')
+  await startDefaultDesktop()
   await harness.preparing.promise
   harness.prepared.resolve()
   await harness.hostStarted.promise
@@ -3578,4 +3673,625 @@ it('disables native product events for a disabled Desktop launch', async () => {
   await harness.navigated.promise
   expect(harness.analytics).not.toHaveBeenCalled()
   harness.analyticsEnabled = true
+})
+
+describe('project welcome', () => {
+  function tempRoot(label: string): string {
+    const root = mkdtempSync(join(tmpdir(), `dshs-welcome-${label}-`))
+    onTestFinished(() => { rmSync(root, { recursive: true, force: true }) })
+    return root
+  }
+
+  async function createProjectFixture(root: string, name = 'Welcome Project') {
+    const result = await initializeProject(root, { name })
+    if (result.kind !== 'created') throw new Error(`project fixture was not created: ${result.kind}`)
+    return result
+  }
+
+  async function welcomeBootstrap(): Promise<ProjectWelcomeBootstrap> {
+    return await Promise.resolve(invoke(PROJECT_WELCOME_IPC.bootstrap, 'app')) as ProjectWelcomeBootstrap
+  }
+
+  async function welcomeView(): Promise<ProjectWelcomeView> {
+    return (await welcomeBootstrap()).view
+  }
+
+  async function waitForWelcomePhase(phase: ProjectWelcomeView['phase']): Promise<ProjectWelcomeView> {
+    let latest: ProjectWelcomeView | undefined
+    await vi.waitFor(async () => {
+      latest = await welcomeView()
+      expect(latest.phase).toBe(phase)
+    })
+    if (latest === undefined) throw new Error('project welcome view was not read')
+    return latest
+  }
+
+  it('shows the welcome page without starting a Host and lists the recents store', async () => {
+    const root = tempRoot('recents')
+    const created = await createProjectFixture(root, 'Recent One')
+    const manifestPath = created.layout.manifestPath
+    const recorded = await new RecentProjectsStore().record({
+      manifestPath, id: created.manifest.id, name: created.manifest.name, lastOpenedAt: 1234567890,
+    })
+    expect(recorded.problem).toBeUndefined()
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await window.shown.promise
+    expect(harness.hosts).toHaveLength(0)
+    expect(harness.applyRelease).not.toHaveBeenCalled()
+    expect(window.show).toHaveBeenCalledOnce()
+    expect(window.urls).toEqual([])
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+    const boot = await welcomeBootstrap()
+    expect(boot.locale).toBe('en')
+    expect(boot.messages.projectWelcomeStart).toBe(en.projectWelcomeStart)
+    expect(boot.view).toEqual({
+      phase: 'launcher',
+      recents: [{ manifestPath, name: 'Recent One', lastOpenedAt: 1234567890 }],
+    })
+  })
+
+  it('opens a recent project through validation, Host seam, official workspace and recent-project recording', async () => {
+    const root = tempRoot('open')
+    const created = await createProjectFixture(root, 'Opened Project')
+    const context = await resolveProjectHostContext(created.layout.manifestPath)
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts[0]!
+    expect(host.profile).toBe(context.profileDir)
+    expect(host.options.cwd).toBe(context.rootDir)
+    expect(host.options.environment).toMatchObject({
+      [PROJECT_HOST_HOME_ENV]: context.dataDir,
+      [PROJECT_HOST_ROOT_ENV]: context.rootDir,
+      [PROJECT_HOST_NAME_ENV]: context.manifest.name,
+      DSH_HOME: join(harness.app.getPath('userData'), 'dsh-home'),
+    })
+    expect(projectProfile.ensure).toHaveBeenCalledWith(expect.objectContaining({
+      rootDir: context.rootDir, profileDir: context.profileDir,
+    }))
+    expect(harness.windows).toHaveLength(1)
+    host.ready.resolve()
+    await harness.navigated.promise
+    await vi.waitFor(() => { expect(window.show).toHaveBeenCalledTimes(2) })
+    expect(window.webContents.mainFrame.url).toBe('dsh-app://app/')
+    expect(await Promise.resolve(invoke(DESKTOP_IPC.boot))).toEqual({ injections: [], streamBaseUrl: 'http://127.0.0.1:3080' })
+    await vi.waitFor(async () => {
+      expect((await new RecentProjectsStore().read()).projects[0]).toMatchObject({
+        manifestPath: context.manifestPath, id: context.manifest.id, name: 'Opened Project',
+      })
+    })
+  })
+
+  it('reports an unsupported manifest version on the welcome page and opens it after the file is fixed', async () => {
+    const root = tempRoot('invalid')
+    const manifestPath = join(root, 'dshs.project.json')
+    writeFileSync(manifestPath, JSON.stringify({ formatVersion: 2 }))
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', manifestPath)
+    const view = await waitForWelcomePhase('error')
+    if (view.phase !== 'error') throw new Error('expected the error view')
+    expect(view.operation).toBe('open')
+    expect(view.error.code).toBe('manifest-unsupported-version')
+    expect(view.error.path).toBe(manifestPath)
+    expect(view.error.message).toBe(formatDesktopMessage(en.projectWelcomeErrorManifestUnsupportedVersion, { version: '2' }))
+    expect(view.error.detail).toContain('formatVersion 2')
+    expect(harness.hosts).toHaveLength(0)
+    expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
+    expect(window.urls).toEqual([])
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+    rmSync(manifestPath)
+    const created = await initializeProject(root, { name: 'Fixed Project' })
+    expect(created.kind).toBe('created')
+    await vi.advanceTimersByTimeAsync(0)
+    await invoke(PROJECT_WELCOME_IPC.retry, 'app')
+    await harness.hostStarted.promise
+    harness.hosts[0]!.ready.resolve()
+    await harness.navigated.promise
+    await vi.waitFor(() => { expect(window.show).toHaveBeenCalledTimes(2) })
+    await vi.waitFor(async () => {
+      expect((await new RecentProjectsStore().read()).projects[0]).toMatchObject({ name: 'Fixed Project' })
+    })
+  })
+
+  it('cleans up a failed project Host start, selects the global profile, and retries with a new Host', async () => {
+    const root = tempRoot('host-failure')
+    const created = await createProjectFixture(root, 'Failing Project')
+    const context = await resolveProjectHostContext(created.layout.manifestPath)
+    const { DesktopProfileSelection: Selection } = await import('../src/desktop-profile-selection.ts')
+    const selectProject = vi.spyOn(Selection.prototype, 'selectProject')
+    const selectGlobal = vi.spyOn(Selection.prototype, 'selectGlobal')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    expect(selectProject).toHaveBeenCalledOnce()
+    const host = harness.hosts[0]!
+    host.ready.reject(new Error('project host startup boom'))
+    await host.stopping.promise
+    host.exited.resolve()
+    const view = await waitForWelcomePhase('error')
+    if (view.phase !== 'error') throw new Error('expected the error view')
+    expect(view.error.code).toBe('project-host-start-failed')
+    expect(view.error.detail).toContain('project host startup boom')
+    expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
+    expect(host.stop).toHaveBeenCalled()
+    expect(selectGlobal).toHaveBeenCalled()
+    expect(window.urls).toEqual([])
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+    const restarted = harness.nextHostStart()
+    await vi.advanceTimersByTimeAsync(0)
+    await invoke(PROJECT_WELCOME_IPC.retry, 'app')
+    await restarted
+    expect(harness.hosts).toHaveLength(2)
+    expect(harness.hosts[1]!.profile).toBe(context.profileDir)
+    expect(harness.hosts[1]!.options.cwd).toBe(context.rootDir)
+    harness.hosts[1]!.ready.resolve()
+    await harness.navigated.promise
+    await vi.waitFor(() => { expect(window.show).toHaveBeenCalledTimes(2) })
+  })
+
+  it('creates a new project from a folder using the folder name and enters its workspace', async () => {
+    const root = tempRoot('new')
+    harness.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [root] })
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    await invoke(PROJECT_WELCOME_IPC.createProject, 'app')
+    await harness.hostStarted.promise
+    expect(harness.dialog.showOpenDialog.mock.calls[0]![1]).toMatchObject({
+      title: en.projectWelcomeDialogNewTitle,
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    const manifestPath = join(root, 'dshs.project.json')
+    const manifest = await readProjectManifest(manifestPath)
+    expect(manifest.kind).toBe('ready')
+    if (manifest.kind === 'ready') expect(manifest.manifest.name).toBe(basename(root))
+    expect(existsSync(join(root, '.dsh', 'profiles', 'project'))).toBe(true)
+    expect(projectProfile.ensure).toHaveBeenCalledOnce()
+    harness.hosts[0]!.ready.resolve()
+    await harness.navigated.promise
+    await vi.waitFor(() => { expect(harness.windows[0]!.show).toHaveBeenCalledTimes(2) })
+    await vi.waitFor(async () => {
+      expect((await new RecentProjectsStore().read()).projects[0]).toMatchObject({
+        manifestPath, name: basename(root),
+      })
+    })
+  })
+
+  it('does not overwrite an existing manifest when creating a project and reports the conflict', async () => {
+    const root = tempRoot('exists')
+    const existing = await createProjectFixture(root, 'Existing Project')
+    const before = readFileSync(existing.layout.manifestPath, 'utf8')
+    harness.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [root] })
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.createProject, 'app')
+    const view = await waitForWelcomePhase('error')
+    if (view.phase !== 'error') throw new Error('expected the error view')
+    expect(view.operation).toBe('new')
+    expect(view.error.code).toBe('project-exists')
+    expect(readFileSync(existing.layout.manifestPath, 'utf8')).toBe(before)
+    expect(harness.hosts).toHaveLength(0)
+    expect(window.urls).toEqual([])
+  })
+
+  it('uses a json-only file dialog with the manifest default name and opens the chosen file', async () => {
+    harness.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    await invoke(PROJECT_WELCOME_IPC.chooseProjectFile, 'app')
+    expect(harness.dialog.showOpenDialog.mock.calls[0]![1]).toMatchObject({
+      title: en.projectWelcomeDialogOpenTitle,
+      defaultPath: 'dshs.project.json',
+      properties: ['openFile'],
+      filters: [{ name: en.projectWelcomeDialogOpenFilter, extensions: ['json'] }],
+    })
+    expect((await welcomeView()).phase).toBe('launcher')
+    expect(harness.hosts).toHaveLength(0)
+    const created = await createProjectFixture(tempRoot('chosen'), 'Chosen Project')
+    harness.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [created.layout.manifestPath] })
+    await invoke(PROJECT_WELCOME_IPC.chooseProjectFile, 'app')
+    await harness.hostStarted.promise
+    expect(harness.hosts[0]!.profile).toBe((await resolveProjectHostContext(created.layout.manifestPath)).profileDir)
+  })
+
+  it('uses the ordinary global Desktop profile when the default DSH_HOME button is chosen', async () => {
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.useDefaultDesktop, 'app')
+    await harness.preparing.promise
+    expect(harness.applyRelease).toHaveBeenCalledOnce()
+    expect(window.urls).toEqual(['dsh-app://app/'])
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    expect(harness.hosts[0]!.profile).toBe('desktop-test-profile')
+    expect(harness.hosts[0]!.options.cwd).toBeUndefined()
+    expect(harness.hosts[0]!.options.environment?.DSHS_PROJECT_ROOT).toBeUndefined()
+    expect(harness.hosts[0]!.options.environment?.DSHS_PROJECT_HOME).toBeUndefined()
+    harness.hosts[0]!.ready.resolve()
+    await harness.navigated.promise
+    await vi.waitFor(() => { expect(window.show).toHaveBeenCalledTimes(2) })
+  })
+
+  it('cancels a pending project start through back and starts cleanly after the Host is released', async () => {
+    const root = tempRoot('cancel')
+    const created = await createProjectFixture(root, 'Cancelled Project')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts[0]!
+    await invoke(PROJECT_WELCOME_IPC.back, 'app')
+    await waitForWelcomePhase('launcher')
+    host.ready.resolve()
+    host.exited.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.hosts).toHaveLength(1)
+    expect(window.urls).toEqual([])
+    expect(window.show).toHaveBeenCalledOnce()
+    const restarted = harness.nextHostStart()
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await restarted
+    harness.hosts[1]!.ready.resolve()
+    await harness.navigated.promise
+    await vi.waitFor(() => { expect(window.show).toHaveBeenCalledTimes(2) })
+  })
+
+  it('opens the global workspace settings when the shortcut command registers after the settings button', async () => {
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openGlobalSettings, 'app')
+    await harness.preparing.promise
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    harness.hosts[0]!.ready.resolve()
+    await Promise.resolve(invoke(DESKTOP_IPC.boot))
+    const registered = await Promise.resolve(invoke(DESKTOP_IPC.shortcutsGet, 'app', [
+      { id: 'settings.open', defaults: {
+        'desktop:macos': { code: 'Comma', modifiers: ['primary'] },
+        'desktop:windows': { code: 'Comma', modifiers: ['primary'] },
+      } },
+    ])) as { revision: string }
+    await vi.advanceTimersByTimeAsync(100)
+    expect(window.webContents.send).toHaveBeenCalledWith(DESKTOP_IPC.shortcutsInput, {
+      kind: 'menu', commandId: 'settings.open', revision: registered.revision,
+    })
+    const settingsCommand = () => window.webContents.send.mock.calls
+      .filter(([channel]) => channel === DESKTOP_IPC.shortcutsInput)
+    expect(settingsCommand()).toHaveLength(1)
+    // First-run onboarding can close the panel; the verified retry opens it again once the page is ready.
+    await vi.advanceTimersByTimeAsync(1_800)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(settingsCommand()).toHaveLength(2)
+    window.webContents.executeJavaScript.mockResolvedValueOnce(true)
+    await vi.advanceTimersByTimeAsync(1_800)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(settingsCommand()).toHaveLength(2)
+  })
+
+  function projectCloseItem(): MenuItemConstructorOptions {
+    const item = applicationMenuItems().find(entry => entry.id === 'dsh-project-close')
+    if (item === undefined) throw new Error('project close menu item missing')
+    return item
+  }
+
+  async function openProjectToWorkspace(root: string, name: string) {
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const created = await createProjectFixture(root, name)
+    const context = await resolveProjectHostContext(created.layout.manifestPath)
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts.at(-1)!
+    host.ready.resolve()
+    await harness.navigated.promise
+    const window = harness.windows[0]!
+    await vi.waitFor(() => { expect(window.show.mock.calls.length).toBeGreaterThanOrEqual(2) })
+    await vi.waitFor(async () => {
+      const recent = (await new RecentProjectsStore().read()).projects.find(item => item.manifestPath === context.manifestPath)
+      expect(recent).toBeDefined()
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    return { context, host, window }
+  }
+
+  it('closes a project from the application menu, clears Host state, and returns to the welcome page', async () => {
+    const { context, host, window } = await openProjectToWorkspace(tempRoot('close'), 'Closable Project')
+    const { DesktopProfileSelection: Selection } = await import('../src/desktop-profile-selection.ts')
+    const selectGlobal = vi.spyOn(Selection.prototype, 'selectGlobal')
+    const item = projectCloseItem()
+    expect(item.label).toBe(en.closeProjectMenu)
+    expect(item.accelerator).toBe('CmdOrCtrl+Shift+W')
+    ;(item.click as () => void)()
+    await host.stopping.promise
+    expect(host.inspectQuit).toHaveBeenCalledOnce()
+    expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
+    host.exited.resolve()
+    await vi.waitFor(async () => { expect((await welcomeView()).phase).toBe('launcher') })
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+    expect(selectGlobal).toHaveBeenCalled()
+    expect(window.webContents.navigationHistory.clear).toHaveBeenCalled()
+    expect(harness.clearStorageData).toHaveBeenCalledWith({ origin: 'dsh-app://app' })
+    expect(harness.removeLegacyHostCookies).toHaveBeenCalled()
+    const view = await welcomeView()
+    if (view.phase !== 'launcher') throw new Error('expected the launcher view')
+    expect(view.recents.some(entry => entry.manifestPath === context.manifestPath)).toBe(true)
+
+    // Switching projects is close → welcome → open another; the old Host had exited before the next started.
+    const second = await createProjectFixture(tempRoot('close-second'), 'Second Project')
+    const nextStart = harness.nextHostStart()
+    const nextNavigation = harness.nextNavigation()
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', second.layout.manifestPath)
+    await nextStart
+    expect(harness.hosts).toHaveLength(2)
+    expect(host.stop.mock.invocationCallOrder[0]!).toBeLessThan(harness.hosts[1]!.start.mock.invocationCallOrder[0]!)
+    harness.hosts[1]!.ready.resolve()
+    await nextNavigation
+  })
+
+  it('asks the official Host task question before closing and keeps the project when cancelled', async () => {
+    const { host, window } = await openProjectToWorkspace(tempRoot('close-confirm'), 'Busy Project')
+    host.inspectQuit.mockResolvedValueOnce({ activeTasks: true, scheduledTasks: false })
+    harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 1, checkboxChecked: false })
+    ;(projectCloseItem().click as () => void)()
+    await vi.waitFor(() => { expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce() })
+    expect(harness.dialog.showMessageBox.mock.lastCall![0]).toMatchObject({
+      message: en.closeProjectTitle,
+      detail: en.closeProjectActiveTasks,
+      buttons: [en.closeProjectConfirm, en.cancel],
+    })
+    expect(host.stop).not.toHaveBeenCalled()
+    expect(window.webContents.mainFrame.url).toBe('dsh-app://app/')
+    await vi.advanceTimersByTimeAsync(0)
+
+    host.inspectQuit.mockResolvedValueOnce({ activeTasks: true, scheduledTasks: true })
+    harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+    ;(projectCloseItem().click as () => void)()
+    await host.stopping.promise
+    host.exited.resolve()
+    await vi.waitFor(async () => { expect((await welcomeView()).phase).toBe('launcher') })
+    expect((harness.dialog.showMessageBox.mock.lastCall![0] as MessageBoxOptions).detail).toBe(en.closeProjectActiveAndScheduledTasks)
+    expect(host.inspectQuit).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports a failed project Host stop in the welcome page and retries cleanup before another project opens', async () => {
+    const { host, window } = await openProjectToWorkspace(tempRoot('close-stop'), 'Sticky Project')
+    host.stop.mockRejectedValueOnce(new Error('project host would not stop'))
+    ;(projectCloseItem().click as () => void)()
+    const view = await waitForWelcomePhase('error')
+    if (view.phase !== 'error') throw new Error('expected the error view')
+    expect(view.error.code).toBe('project-host-stop-failed')
+    expect(view.error.message).toBe(en.projectWelcomeErrorHostStop)
+    expect(view.error.detail).toContain('project host would not stop')
+    expect(view.heading).toBe(en.projectWelcomeErrorCloseTitle)
+    expect(view.description).toBe(en.projectWelcomeErrorCloseDescription)
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+    expect(harness.hosts).toHaveLength(1)
+
+    host.exited.resolve()
+    await invoke(PROJECT_WELCOME_IPC.retry, 'app')
+    await vi.waitFor(async () => { expect((await welcomeView()).phase).toBe('launcher') })
+    expect(harness.hosts).toHaveLength(1)
+    const other = await createProjectFixture(tempRoot('close-stop-other'), 'Other Project')
+    const nextStart = harness.nextHostStart()
+    const nextNavigation = harness.nextNavigation()
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', other.layout.manifestPath)
+    await nextStart
+    expect(harness.hosts).toHaveLength(2)
+    harness.hosts[1]!.ready.resolve()
+    await nextNavigation
+  })
+
+  it('keeps a failed cancel cleanup retryable instead of dropping the blocker', async () => {
+    const created = await createProjectFixture(tempRoot('cancel-stop-fail'), 'Cancel Failure')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts[0]!
+    host.stop.mockImplementationOnce(() => {
+      host.stopping.resolve()
+      host.ready.reject(new Error('child stopped'))
+      return Promise.reject(new Error('host will not stop'))
+    })
+    await invoke(PROJECT_WELCOME_IPC.back, 'app')
+    const view = await waitForWelcomePhase('error')
+    if (view.phase !== 'error') throw new Error('expected the error view')
+    expect(view.error.code).toBe('project-host-stop-failed')
+    expect(view.error.detail).toContain('host will not stop')
+    expect(view.heading).toBe(en.projectWelcomeErrorCloseTitle)
+    host.exited.resolve()
+    await invoke(PROJECT_WELCOME_IPC.retry, 'app')
+    await vi.waitFor(async () => { expect((await welcomeView()).phase).toBe('launcher') })
+    expect(harness.hosts).toHaveLength(1)
+  })
+
+  it('cancels after Host readiness while the welcome preference read is pending, without entering the old workspace', async () => {
+    const created = await createProjectFixture(tempRoot('cancel-read'), 'Read Pending')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts[0]!
+    const read = Promise.withResolvers<Response>()
+    host.fetch.mockImplementationOnce(() => read.promise)
+    host.ready.resolve()
+    await vi.waitFor(() => { expect(host.fetch).toHaveBeenCalledOnce() })
+    await invoke(PROJECT_WELCOME_IPC.back, 'app')
+    await waitForWelcomePhase('launcher')
+    await host.stopping.promise
+    host.exited.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    read.resolve(Response.json({
+      loggedIn: true, hasApiKey: true, writable: true, localePreference: null, themePreference: 'dark',
+    }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(window.urls).toEqual([])
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+    await vi.waitFor(() => { expect(window.show.mock.calls.length).toBeGreaterThanOrEqual(2) })
+    expect(harness.hosts).toHaveLength(1)
+  })
+
+  it('cancels the official credential gate back to the launcher without quitting', async () => {
+    const created = await createProjectFixture(tempRoot('cancel-gate'), 'Gate Project')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts[0]!
+    host.fetch.mockResolvedValueOnce(Response.json({
+      loggedIn: false, hasApiKey: false, writable: true, localePreference: null, themePreference: 'system',
+    }))
+    host.ready.resolve()
+    await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
+    const welcomeWindow = harness.windows[1]!
+    expect(window.hide).toHaveBeenCalled()
+    const back = invoke(PROJECT_WELCOME_IPC.back, 'app')
+    await host.stopping.promise
+    host.exited.resolve()
+    await Promise.resolve(back)
+    await vi.waitFor(async () => { expect((await welcomeView()).phase).toBe('launcher') })
+    expect(welcomeWindow.isDestroyed()).toBe(true)
+    expect(harness.app.quit).not.toHaveBeenCalled()
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+  })
+
+  it('cancels a pending workspace navigation before the workspace commit', async () => {
+    const created = await createProjectFixture(tempRoot('cancel-nav'), 'Navigating Project')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts[0]!
+    const release = Promise.withResolvers<undefined>()
+    const originalLoadURL = window.loadURL.bind(window)
+    window.loadURL = async (url: string) => {
+      if (url !== 'dsh-app://app/') return originalLoadURL(url)
+      window.urls.push(url)
+      await release.promise
+    }
+    host.ready.resolve()
+    await vi.waitFor(() => { expect(window.urls).toContain('dsh-app://app/') })
+    await invoke(PROJECT_WELCOME_IPC.back, 'app')
+    await waitForWelcomePhase('launcher')
+    await host.stopping.promise
+    host.exited.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    release.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+    expect(harness.hosts).toHaveLength(1)
+    await vi.waitFor(() => { expect(window.show.mock.calls.length).toBeGreaterThanOrEqual(2) })
+  })
+
+  it('times out an unresponsive project Host startup and offers a retryable welcome error', async () => {
+    const created = await createProjectFixture(tempRoot('timeout-start'), 'Slow Host')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts[0]!
+    await vi.advanceTimersByTimeAsync(PROJECT_OPEN_DEADLINE_MS)
+    await host.stopping.promise
+    host.exited.resolve()
+    const view = await waitForWelcomePhase('error')
+    if (view.phase !== 'error') throw new Error('expected the error view')
+    expect(view.error.code).toBe('project-host-start-timeout')
+    expect(view.error.message).toBe(en.projectWelcomeErrorHostTimeout)
+    expect(view.error.detail).toContain('startup deadline')
+    expect(host.stop).toHaveBeenCalled()
+    expect(window.urls).toEqual([])
+    const restarted = harness.nextHostStart()
+    const nextNavigation = harness.nextNavigation()
+    await vi.advanceTimersByTimeAsync(0)
+    await invoke(PROJECT_WELCOME_IPC.retry, 'app')
+    await restarted
+    expect(harness.hosts).toHaveLength(2)
+    harness.hosts[1]!.ready.resolve()
+    await nextNavigation
+  })
+
+  it('times out a pending openInitialWindow read after Host readiness without entering the workspace', async () => {
+    const created = await createProjectFixture(tempRoot('timeout-read'), 'Slow Preferences')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    const host = harness.hosts[0]!
+    host.fetch.mockImplementationOnce(() => new Promise<Response>(() => {}))
+    host.ready.resolve()
+    await vi.waitFor(() => { expect(host.fetch).toHaveBeenCalledOnce() })
+    await vi.advanceTimersByTimeAsync(PROJECT_OPEN_DEADLINE_MS)
+    await host.stopping.promise
+    host.exited.resolve()
+    const view = await waitForWelcomePhase('error')
+    if (view.phase !== 'error') throw new Error('expected the error view')
+    expect(view.error.code).toBe('project-host-start-timeout')
+    expect(window.urls).toEqual([])
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+  })
+
+  it('follows the official persisted theme in the welcome state, while a project loads, and after closing it', async () => {
+    const profile = join(harness.app.getPath('userData'), 'desktop-profile')
+    mkdirSync(profile, { recursive: true })
+    writeFileSync(join(profile, 'cordis.patch.yml'), '- id: ui-theme\n  config:\n    preference: dark\n')
+    harness.desktopProfilePath = profile
+    const created = await createProjectFixture(tempRoot('theme'), 'Theme Project')
+    writeFileSync(join(created.layout.profileDir, 'cordis.patch.yml'),
+      '- id: ui-theme\n  config:\n    preference: light\n')
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    expect(harness.nativeTheme.themeSource).toBe('dark')
+    const window = harness.windows[0]!
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await harness.hostStarted.promise
+    expect(harness.nativeTheme.themeSource).toBe('light')
+    const host = harness.hosts[0]!
+    host.fetch.mockResolvedValueOnce(Response.json({
+      loggedIn: true, hasApiKey: true, writable: true, localePreference: null, themePreference: 'light',
+    }))
+    host.ready.resolve()
+    await harness.navigated.promise
+    await vi.waitFor(() => { expect(window.show.mock.calls.length).toBeGreaterThanOrEqual(2) })
+    await vi.waitFor(async () => {
+      const recent = (await new RecentProjectsStore().read()).projects.find(item => item.manifestPath === created.layout.manifestPath)
+      expect(recent).toBeDefined()
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.nativeTheme.themeSource).toBe('light')
+    ;(projectCloseItem().click as () => void)()
+    await host.stopping.promise
+    host.exited.resolve()
+    await vi.waitFor(async () => { expect((await welcomeView()).phase).toBe('launcher') })
+    expect(harness.nativeTheme.themeSource).toBe('dark')
+  })
+
+  it('installs a confirmed update from the Host-less welcome state instead of reporting a task-status failure', async () => {
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    harness.updateState = { phase: 'ready', version: '1.0.1-nightly.1' }
+    harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+    await expect(harness.prepareUpdate()).resolves.toBe(true)
+    expect(harness.hosts).toHaveLength(0)
+    expect((harness.dialog.showMessageBox.mock.lastCall![0] as MessageBoxOptions).buttons).toEqual([en.installAndRestart])
+    const created = await createProjectFixture(tempRoot('update-open'), 'Frozen Project')
+    await invoke(PROJECT_WELCOME_IPC.openRecent, 'app', created.layout.manifestPath)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.hosts).toHaveLength(0)
+  })
 })

@@ -10,7 +10,7 @@ import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
 import { access, readFile, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { adoptMovedAppImage, installLinuxAppImageEntry } from './linux-appimage-entry.ts'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   app,
   BrowserWindow,
@@ -30,6 +30,25 @@ import {
 } from 'electron'
 import { resolveDesktopPaths } from './paths.ts'
 import { DesktopProjectManager } from './project-manager.ts'
+import { DesktopProfileSelection } from './desktop-profile-selection.ts'
+import { ensureProjectProfile } from './project-profile.ts'
+import { resolveProjectHostContext, withoutProjectHostEnvironment, type ProjectHostContext } from './project-host-context.ts'
+import { resolveProjectLayoutForRoot } from './project-layout.ts'
+import { initializeProject } from './project-initializer.ts'
+import { PROJECT_MANIFEST_FILENAME } from './project-manifest.ts'
+import { RecentProjectsStore } from './project-recents.ts'
+import {
+  describeProjectWelcomeError, projectExistsError, projectHostStartError, projectHostStopError, projectHostTimeoutError,
+} from './project-welcome-errors.ts'
+import { readDesktopThemePreference, type DesktopThemePreference } from './project-welcome-theme.ts'
+import { PROJECT_OPEN_DEADLINE_MS, ProjectOperationTimeoutError, awaitProjectStep } from './project-operation-deadline.ts'
+import {
+  PROJECT_WELCOME_IPC,
+  type ProjectWelcomeError,
+  type ProjectWelcomeOperation,
+  type ProjectWelcomeView,
+} from './project-welcome-api.ts'
+import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { createDesktopSharedTextures } from './shared-texture/main.ts'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
 import { DesktopPlatformView, PLATFORM_IPC, platformBounds } from './platform-view.ts'
@@ -99,6 +118,9 @@ let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('us
  * failure while tearing down a ready backend still reads as `running`.
  */
 let backendReady = false
+/** The profile targeted by Host launch preparation and fatal recovery; a project Host replaces the global default. */
+const globalDesktopPaths = resolveDesktopPaths()
+const profileSelection = new DesktopProfileSelection(globalDesktopPaths)
 /** Error-level console output of the primary window, attached to crash reports. */
 const rendererConsole = new RendererConsoleTail()
 
@@ -125,7 +147,7 @@ const recovery = new DesktopFatalRecovery({
   show: options => dialog.showMessageBox(options),
   stop: () => { shuttingDown = true; return stopForRecovery() },
   disablePlugins: async () => {
-    const manager = new DesktopProjectManager(resolveDesktopPaths(), runtimeResources())
+    const manager = new DesktopProjectManager(profileSelection.paths, runtimeResources())
     const backupPath = await manager.disableAllPlugins()
     console.info('Desktop profile recovery completed:', { profilePatchBackup: backupPath ?? null, homePatch: 'unchanged' })
   },
@@ -291,7 +313,7 @@ function platformLoginUrl(authorizeUrl: string): string {
   return url.href
 }
 
-function createWindow(preload: string, show = false, primary = false): BrowserWindow {
+function createWindow(preload: string, show = false, primary = false, additionalArguments: readonly string[] = []): BrowserWindow {
   const window = new BrowserWindow({
     width: 1280,
     height: 820,
@@ -327,6 +349,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
       webSecurity: true,
       webviewTag: primary,
       devTools: true,
+      ...(additionalArguments.length === 0 ? {} : { additionalArguments: [...additionalArguments] }),
     },
   })
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -429,13 +452,10 @@ async function main(): Promise<void> {
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
   const resources = runtimeResources()
-  const paths = resolveDesktopPaths()
   const development = !app.isPackaged
   const primaryRuntime = development
     ? developmentPrimaryRuntime()
     : join(process.resourcesPath, 'runtime', 'primary-runtime')
-  const activeProject = paths.profile
-  const manager = new DesktopProjectManager(paths, resources)
   // Dock and Finder launches inherit only launchd's environment; every Host shares one login-shell read.
   const loginShellRead = new AbortController()
   // The probe runs in its own process group, which outlives Desktop unless the read is aborted.
@@ -448,11 +468,37 @@ async function main(): Promise<void> {
   })
   let hostEnvironment: NodeJS.ProcessEnv = process.env
   const prepareHostEnvironment = async (): Promise<void> => { hostEnvironment = await loginShell }
+  const prepareDesktopProfile = async (): Promise<void> => {
+    const project = profileSelection.project
+    if (project === undefined) {
+      await new DesktopProjectManager(profileSelection.paths, resources).applyRelease()
+      return
+    }
+    await ensureProjectProfile(project)
+  }
   let quitting = false
   let startup: Promise<void> | undefined
   let workspaceRecovery: Promise<void> | undefined
   let mainWindow: BrowserWindow | undefined
   let welcomeWindow: BrowserWindow | undefined
+  /**
+   * Apply one persisted or Host-reported theme preference and keep the Windows caption in step with it.
+   * The welcome document follows Electron's `prefers-color-scheme`, which `nativeTheme.themeSource` drives.
+   * @param preference - Official theme preference for the active profile.
+   */
+  const applyThemePreference = (preference: DesktopThemePreference): void => {
+    if (nativeTheme.themeSource === preference) return
+    nativeTheme.themeSource = preference
+    const window = mainWindow
+    if (process.platform !== 'win32' || window === undefined || window.isDestroyed()) return
+    window.setTitleBarOverlay({
+      color: chromeFallbackFill(), symbolColor: nativeTheme.shouldUseDarkColors ? '#f9fafb' : '#0f1115',
+    })
+    window.setBackgroundColor(chromeFallbackFill())
+  }
+  /** @returns the official theme preference stored for the ordinary global Desktop profile. */
+  const welcomeThemePreference = (): DesktopThemePreference =>
+    readDesktopThemePreference(globalDesktopPaths.profile, resolveDshHome())
   const installFileDrag = (): (() => Promise<void>) => installDesktopFileDrag(
     event => assertProductSender(event),
     (address, signal) => {
@@ -473,6 +519,37 @@ async function main(): Promise<void> {
     if (failure?.status === 'rejected') throw failure.reason
   }
   let enteredWorkspace = false
+  type ProjectWelcomeAttempt =
+    | { readonly kind: 'open'; readonly manifestPath: string }
+    | { readonly kind: 'new'; readonly rootDir: string }
+  interface ActiveProjectOperation {
+    readonly id: number
+    readonly operation: ProjectWelcomeOperation
+    readonly manifestPath: string
+    readonly rootDir: string | undefined
+    cancelled: boolean
+    timedOut: boolean
+    readonly abort: AbortController
+    readonly signal: AbortSignal
+    readonly deadlineAt: number
+    readonly done: Promise<void>
+  }
+  let projectWelcomeShown = false
+  let projectWelcomeView: ProjectWelcomeView = { phase: 'launcher', recents: [] }
+  let projectWelcomeOperationSequence = 0
+  let activeProjectOperation: ActiveProjectOperation | undefined
+  let lastProjectAttempt: ProjectWelcomeAttempt | undefined
+  /** A Host stop failed and still blocks the next start until a retry proves the Host exited. */
+  let projectCleanupBlocked = false
+  let projectTeardown: Promise<void> | undefined
+  let projectCloseRequest: Promise<void> | undefined
+  /** Installation handoff freezes welcome actions after a Host-less update was approved. */
+  let updateInstallInProgress = false
+  let pendingGlobalSettings = false
+  let settingsOpenTimer: ReturnType<typeof setTimeout> | undefined
+  let settingsVerifyTimer: ReturnType<typeof setTimeout> | undefined
+  let settingsOpenAttempts = 0
+  let settingsOpenRetries = 0
   // NSIS passes --updated when it launches the application after installation.
   let raiseAfterUpdate = process.platform === 'win32' && process.argv.includes('--updated')
   let shellInstallerOwnsQuit = false
@@ -534,6 +611,8 @@ async function main(): Promise<void> {
   })
   const appPreload = fileURLToPath(new URL('./preload-app.cjs', import.meta.url))
   const applicationUrl = `${SCHEME}://app/`
+  /** URL origin of shell-owned application documents; a custom scheme's URL `origin` serializes as null. */
+  const applicationOrigin = `${SCHEME}://app`
   let hostUrl: string | undefined
   let hostCookie: string | undefined
   const browserGuests = new DesktopBrowserGuests(() => hostUrl)
@@ -586,9 +665,16 @@ async function main(): Promise<void> {
     () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' || process.platform === 'linux' ? process.platform : 'darwin',
     owner => isMandatory() || updateOverlays.input(owner).blocked)
   const backend = new DesktopBackendController((onFailure) => {
-    const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject, {
+    const project = profileSelection.project
+    const environment: NodeJS.ProcessEnv = {
+      ...withoutProjectHostEnvironment(hostEnvironment),
+      DSH_CLIENT_VERSION: desktopClientVersion(),
+    }
+    if (project !== undefined) Object.assign(environment, project.environment)
+    const host = new DesktopHostProcess(resources.node, resources.dsh, project?.profileDir ?? profileSelection.paths.profile, {
+      ...(project === undefined ? {} : { cwd: project.rootDir }),
       inspectPort: developmentHostInspectPort(development),
-      environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() },
+      environment,
       primaryRuntime,
       packageManager: resources,
       frameReceiverPath: resources.frameReceiverPath,
@@ -681,8 +767,10 @@ async function main(): Promise<void> {
       resolveDragResource: (address: string, signal?: AbortSignal) => host.resolveDragResource(address, signal),
     }
   }, (state) => {
-    if (state.phase === 'error') reportFatal(state.failure, 'host')
-    else if (!shuttingDown) backendReady = state.phase === 'ready'
+    if (state.phase === 'error') {
+      // A project welcome start owns its Host failure and reports it in the welcome view.
+      if (activeProjectOperation === undefined) reportFatal(state.failure, 'host')
+    } else if (!shuttingDown) backendReady = state.phase === 'ready'
   })
 
   const updateErrors = new WeakMap<DesktopUpdateState, Promise<void>>()
@@ -717,6 +805,7 @@ async function main(): Promise<void> {
       }
       shellInstallerOwnsQuit = false
       updateStoppedHost = false
+      updateInstallInProgress = false
       if (restoreHost) {
         // Only confirmed process exit permits replacement before another installation confirmation.
         const hostReady = backend.start(prepareHostEnvironment)
@@ -749,11 +838,13 @@ async function main(): Promise<void> {
     finally { await Promise.all([operationJournal?.drain(500), reports]) }
   }
 
-  const reconcileBackend = (): Promise<void> => {
+  // The ordinary global Desktop profile startup, shared by the welcome page's default button
+  // and the update-replacement path that resumes the original official behavior.
+  const startDefaultDesktop = (): Promise<void> => {
     startup ??= (async () => {
       await navigateMain(applicationUrl)
       await backend.start(async () => {
-        await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
+        await Promise.all([prepareDesktopProfile(), prepareHostEnvironment()])
       })
       if (backend.host !== undefined) await openInitialWindow()
       if (backend.host !== undefined) updateJournal?.action('workspace-ready')
@@ -765,6 +856,501 @@ async function main(): Promise<void> {
     }).finally(() => { startup = undefined })
     return startup
   }
+
+  const projectWelcomePagePath = join(app.getAppPath(), 'renderer', 'project-welcome.html')
+  const projectWelcomePageUrl = pathToFileURL(projectWelcomePagePath).href
+  const assertProjectWelcomeSender = (event: IpcMainInvokeEvent): void => {
+    const window = mainWindow
+    if (window === undefined || window.isDestroyed() || event.sender !== window.webContents
+      || event.senderFrame === null || event.senderFrame !== window.webContents.mainFrame
+      || event.senderFrame.url !== projectWelcomePageUrl) {
+      throw /* plain-error: IPC sender validation is a security invariant outside the typed project-error domain. */ new Error('desktop project welcome: rejected IPC from an unowned frame')
+    }
+  }
+  const readProjectWelcomeLauncher = async (): Promise<ProjectWelcomeView> => {
+    try {
+      const snapshot = await new RecentProjectsStore().read()
+      const recents = snapshot.projects.map(project => ({
+        manifestPath: project.manifestPath, name: project.name, lastOpenedAt: project.lastOpenedAt,
+      }))
+      return snapshot.problem === undefined
+        ? { phase: 'launcher', recents }
+        : { phase: 'launcher', recents, recentsProblem: snapshot.problem.kind }
+    } catch (error) {
+      console.warn('desktop project welcome: recent projects could not be read', error)
+      return { phase: 'launcher', recents: [], recentsProblem: 'read' }
+    }
+  }
+  const publishProjectWelcomeView = (view: ProjectWelcomeView): void => {
+    projectWelcomeView = view
+    const window = mainWindow
+    if (window !== undefined && !window.isDestroyed()) window.webContents.send(PROJECT_WELCOME_IPC.state, view)
+  }
+  const resetProjectWelcomeLauncher = async (): Promise<void> => {
+    publishProjectWelcomeView(await readProjectWelcomeLauncher())
+  }
+  const clearProjectHostState = (): void => {
+    hostUrl = undefined
+    hostCookie = undefined
+    injections = []
+    welcomeBackend = undefined
+    analyticsEnabled = false
+    navigation = undefined
+    previousAccountStatus = undefined
+    openedAttempt = undefined
+    returnedAttempt = undefined
+  }
+  /** Official welcome windows closed by a deliberate project cancel must not be treated as a quit request. */
+  const cancelledWelcomeWindows = new WeakSet<BrowserWindow>()
+  const closeProjectWelcomeWindow = (): void => {
+    const window = welcomeWindow
+    if (window === undefined || window.isDestroyed()) return
+    cancelledWelcomeWindows.add(window)
+    window.close()
+  }
+  /**
+   * Drop what a closed project document could still reach: shell-origin storage and legacy Host cookies.
+   * Stopping its Host already removed the URL and credential; the window reloads the welcome document.
+   * @param previousHostUrl - Host URL of the closed project, when one ran.
+   */
+  const clearProjectWebState = async (previousHostUrl: string | undefined): Promise<void> => {
+    try {
+      await session.defaultSession.clearStorageData({ origin: applicationOrigin })
+    } catch (error) {
+      console.warn('desktop project welcome: project page storage could not be cleared', error)
+    }
+    if (previousHostUrl !== undefined) {
+      try { await removeLegacyHostCookies(session.defaultSession.cookies, previousHostUrl) } catch (error) {
+        console.warn('desktop project welcome: legacy Host cookies could not be cleared', error)
+      }
+    }
+  }
+  const stopProjectHost = async (): Promise<string | undefined> => {
+    const previousHostUrl = hostUrl
+    let stopFailure: string | undefined
+    try {
+      await backend.stop()
+    } catch (error) {
+      stopFailure = desktopErrorState(error).message
+      console.error('desktop project welcome: could not stop the project Host', error)
+    }
+    profileSelection.selectGlobal()
+    clearProjectHostState()
+    closeProjectWelcomeWindow()
+    await clearProjectWebState(previousHostUrl)
+    return stopFailure
+  }
+  const projectStopFailureView = (
+    operation: ProjectWelcomeOperation, manifestPath: string | undefined, stopFailure: string,
+  ): ProjectWelcomeView => ({
+    phase: 'error', operation, ...(manifestPath === undefined ? {} : { manifestPath }),
+    error: projectHostStopError(locale.messages, manifestPath, stopFailure), canRetry: true,
+    heading: locale.messages.projectWelcomeErrorCloseTitle,
+    description: locale.messages.projectWelcomeErrorCloseDescription,
+  })
+  const showProjectOperationFailure = async (operation: ActiveProjectOperation, error: ProjectWelcomeError): Promise<void> => {
+    const stopFailure = await stopProjectHost()
+    projectCleanupBlocked = stopFailure !== undefined
+    if (quitting) return
+    if (activeProjectOperation !== operation) return
+    // A back press during the failure cleanup still returns to the launcher instead of an error view.
+    if (operation.cancelled) {
+      if (stopFailure === undefined) await showProjectWelcome({ reload: true })
+      else await showProjectWelcome({
+        view: projectStopFailureView(operation.operation, operation.manifestPath, stopFailure), reload: true,
+      })
+      return
+    }
+    let detail = error.detail
+    if (stopFailure !== undefined) detail = detail === undefined ? stopFailure : `${detail}\n${stopFailure}`
+    const failure = detail === undefined ? error : { ...error, detail }
+    await showProjectWelcome({
+      view: { phase: 'error', operation: operation.operation, manifestPath: operation.manifestPath, error: failure, canRetry: true },
+      reload: true,
+    })
+  }
+  const finishCancelledProjectOperation = async (operation: ActiveProjectOperation): Promise<void> => {
+    const stopFailure = await stopProjectHost()
+    projectCleanupBlocked = stopFailure !== undefined
+    if (quitting || activeProjectOperation !== operation) return
+    if (stopFailure !== undefined) {
+      await showProjectWelcome({ view: projectStopFailureView(operation.operation, operation.manifestPath, stopFailure), reload: true })
+      return
+    }
+    await showProjectWelcome({ reload: true })
+  }
+  const showProjectTimeoutFailure = async (operation: ActiveProjectOperation, manifestPath: string, error: unknown): Promise<void> => {
+    operation.timedOut = true
+    operation.abort.abort()
+    await showProjectOperationFailure(operation, projectHostTimeoutError(error, locale.messages, manifestPath))
+  }
+  const recordRecentProject = async (context: ProjectHostContext): Promise<void> => {
+    try {
+      const snapshot = await new RecentProjectsStore().record({
+        manifestPath: context.manifestPath, id: context.manifest.id, name: context.manifest.name, lastOpenedAt: Date.now(),
+      })
+      if (snapshot.problem !== undefined) console.warn('desktop project welcome: recent project was not recorded', snapshot.problem)
+    } catch (error) {
+      console.warn('desktop project welcome: recent project could not be recorded', error)
+    }
+  }
+  const projectOperationCancelled = (operation: ActiveProjectOperation): boolean =>
+    operation.cancelled || operation.timedOut || activeProjectOperation !== operation
+  /** Read the shutdown flags through a call so a previous early return does not narrow them across awaits. */
+  const projectStopped = (): boolean => quitting || shuttingDown
+  /** Resolve with a promise unless the operation aborts first; the original work stays observed. */
+  const abortableStep = <T>(value: Promise<T>, signal: AbortSignal): Promise<T> => new Promise<T>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(/* plain-error: the abort race rejects a generic Promise, not a tool result. */ new Error('project open was cancelled'))
+      return
+    }
+    const onAbort = (): void => {
+      reject(/* plain-error: the abort race rejects a generic Promise, not a tool result. */ new Error('project open was cancelled'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    value.then((result) => { signal.removeEventListener('abort', onAbort); resolve(result) },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error instanceof Error ? error
+          : /* plain-error: the abort race keeps one generic rejection shape. */ new Error(String(error)))
+      })
+  })
+  /** Apply the project's official persisted theme before its Host is ready so the loading view matches its workspace. */
+  const applyProjectTheme = (context: ProjectHostContext): void => {
+    applyThemePreference(readDesktopThemePreference(context.profileDir, resolveDshHome()))
+  }
+  const openProjectFromManifest = async (operation: ActiveProjectOperation, manifestPath: string): Promise<void> => {
+    let context: ProjectHostContext
+    try {
+      context = await resolveProjectHostContext(manifestPath)
+    } catch (error) {
+      if (projectStopped()) return
+      if (projectOperationCancelled(operation)) { await finishCancelledProjectOperation(operation); return }
+      await showProjectOperationFailure(operation, describeProjectWelcomeError(error, locale.messages, manifestPath))
+      return
+    }
+    if (projectStopped()) return
+    if (projectOperationCancelled(operation)) { await finishCancelledProjectOperation(operation); return }
+    applyProjectTheme(context)
+    profileSelection.selectProject(context)
+    try {
+      await awaitProjectStep(operation, backend.start(async () => {
+        const { signal } = operation.abort
+        await Promise.all([
+          abortableStep(ensureProjectProfile(context), signal),
+          abortableStep(loginShell, signal).then((environment) => { hostEnvironment = environment }),
+        ])
+      }))
+    } catch (error) {
+      if (projectStopped()) return
+      if (projectOperationCancelled(operation)) { await finishCancelledProjectOperation(operation); return }
+      if (error instanceof ProjectOperationTimeoutError) { await showProjectTimeoutFailure(operation, manifestPath, error); return }
+      await showProjectOperationFailure(operation, projectHostStartError(error, locale.messages, manifestPath))
+      return
+    }
+    if (projectStopped()) return
+    if (projectOperationCancelled(operation)) { await finishCancelledProjectOperation(operation); return }
+    try {
+      await awaitProjectStep(operation, openInitialWindow(() => projectOperationCancelled(operation)))
+    } catch (error) {
+      if (projectStopped()) return
+      if (projectOperationCancelled(operation)) { await finishCancelledProjectOperation(operation); return }
+      if (error instanceof ProjectOperationTimeoutError) { await showProjectTimeoutFailure(operation, manifestPath, error); return }
+      await showProjectOperationFailure(operation, projectHostStartError(error, locale.messages, manifestPath))
+      return
+    }
+    if (projectStopped()) return
+    if (projectOperationCancelled(operation)) { await finishCancelledProjectOperation(operation); return }
+    if (!enteredWorkspace && welcomeWindow === undefined) {
+      if (projectStopped() || recovery.active) return
+      // The Host can fail while its welcome preferences are read; openInitialWindow then returns without a window.
+      const failure = backend.state.phase === 'error' ? backend.state.failure : 'Desktop Host is unavailable'
+      await showProjectOperationFailure(operation, projectHostStartError(failure, locale.messages, manifestPath))
+      return
+    }
+    await recordRecentProject(context)
+    // A back press can still arrive while the successful open records its recent entry.
+    if (projectOperationCancelled(operation) && !enteredWorkspace) { await finishCancelledProjectOperation(operation); return }
+    lastProjectAttempt = undefined
+  }
+  const runProjectOperation = async (operation: ActiveProjectOperation): Promise<void> => {
+    if (operation.operation === 'new' && operation.rootDir !== undefined) {
+      const result = await initializeProject(operation.rootDir)
+      if (quitting || shuttingDown) return
+      if (operation.cancelled) { await finishCancelledProjectOperation(operation); return }
+      if (result.kind === 'failed') {
+        await showProjectOperationFailure(operation, describeProjectWelcomeError(result.error, locale.messages, operation.manifestPath))
+        return
+      }
+      if (result.kind === 'exists') {
+        await showProjectOperationFailure(operation, projectExistsError(locale.messages, result.layout.manifestPath))
+        return
+      }
+      lastProjectAttempt = { kind: 'open', manifestPath: result.layout.manifestPath }
+      await openProjectFromManifest(operation, result.layout.manifestPath)
+      return
+    }
+    await openProjectFromManifest(operation, operation.manifestPath)
+  }
+  const beginProjectOperation = (operation: ProjectWelcomeOperation, manifestPath: string, rootDir?: string): void => {
+    if (quitting || shuttingDown || enteredWorkspace || updateInstallInProgress) return
+    const id = ++projectWelcomeOperationSequence
+    let resolveDone!: () => void
+    const done = new Promise<void>((resolve) => { resolveDone = resolve })
+    const abort = new AbortController()
+    const active: ActiveProjectOperation = {
+      id, operation, manifestPath, rootDir, cancelled: false, timedOut: false,
+      abort, signal: abort.signal, deadlineAt: Date.now() + PROJECT_OPEN_DEADLINE_MS, done,
+    }
+    activeProjectOperation = active
+    publishProjectWelcomeView({ phase: 'loading', operation, manifestPath })
+    void (async () => {
+      try {
+        await runProjectOperation(active)
+      } catch (error) {
+        if (projectStopped()) return
+        if (active.cancelled) {
+          await finishCancelledProjectOperation(active)
+        } else if (activeProjectOperation === active) {
+          await showProjectOperationFailure(active, describeProjectWelcomeError(error, locale.messages, manifestPath))
+        }
+      } finally {
+        if (activeProjectOperation === active) activeProjectOperation = undefined
+        resolveDone()
+      }
+    })()
+  }
+  const waitForProjectWelcomeIdle = async (): Promise<boolean> => {
+    for (;;) {
+      const current = activeProjectOperation
+      if (current !== undefined) {
+        if (!current.cancelled && !current.timedOut) return false
+        await current.done
+        continue
+      }
+      if (projectTeardown !== undefined) {
+        await projectTeardown
+        continue
+      }
+      if (projectCloseRequest !== undefined) {
+        await projectCloseRequest
+        continue
+      }
+      return !quitting && !shuttingDown && !enteredWorkspace && !updateInstallInProgress
+    }
+  }
+  const chooseProjectFile = async (): Promise<void> => {
+    if (!await waitForProjectWelcomeIdle()) return
+    const window = mainWindow
+    if (window === undefined || window.isDestroyed()) return
+    const selection = await dialog.showOpenDialog(window, {
+      title: locale.messages.projectWelcomeDialogOpenTitle,
+      defaultPath: PROJECT_MANIFEST_FILENAME,
+      properties: ['openFile'],
+      filters: [{ name: locale.messages.projectWelcomeDialogOpenFilter, extensions: ['json'] }],
+    })
+    if (selection.canceled) return
+    const manifestPath = selection.filePaths[0]
+    if (manifestPath === undefined) return
+    if (!await waitForProjectWelcomeIdle()) return
+    lastProjectAttempt = { kind: 'open', manifestPath }
+    beginProjectOperation('open', manifestPath)
+  }
+  const createProject = async (): Promise<void> => {
+    if (!await waitForProjectWelcomeIdle()) return
+    const window = mainWindow
+    if (window === undefined || window.isDestroyed()) return
+    const selection = await dialog.showOpenDialog(window, {
+      title: locale.messages.projectWelcomeDialogNewTitle,
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    if (selection.canceled) return
+    const rootDir = selection.filePaths[0]
+    if (rootDir === undefined) return
+    if (!await waitForProjectWelcomeIdle()) return
+    lastProjectAttempt = { kind: 'new', rootDir }
+    beginProjectOperation('new', resolveProjectLayoutForRoot(rootDir).manifestPath, rootDir)
+  }
+  const openRecentProject = async (manifestPath: unknown): Promise<void> => {
+    if (typeof manifestPath !== 'string' || manifestPath === '') return
+    if (!await waitForProjectWelcomeIdle()) return
+    lastProjectAttempt = { kind: 'open', manifestPath }
+    beginProjectOperation('open', manifestPath)
+  }
+  const retryBlockedProjectCleanup = async (): Promise<boolean> => {
+    try {
+      await backend.stop()
+    } catch (error) {
+      projectCleanupBlocked = true
+      const detail = desktopErrorState(error).message
+      const current = projectWelcomeView
+      if (activeProjectOperation === undefined && current.phase === 'error') {
+        publishProjectWelcomeView({
+          ...current,
+          error: projectHostStopError(locale.messages, current.manifestPath, detail),
+          canRetry: true,
+        })
+      }
+      return false
+    }
+    projectCleanupBlocked = false
+    return true
+  }
+  const retryProjectWelcome = async (): Promise<void> => {
+    if (projectWelcomeView.phase !== 'error') return
+    if (!await waitForProjectWelcomeIdle()) return
+    if (projectCleanupBlocked) {
+      if (!await retryBlockedProjectCleanup()) return
+      const blockedAttempt = lastProjectAttempt
+      if (blockedAttempt === undefined) { await showProjectWelcome({ reload: true }); return }
+      if (blockedAttempt.kind === 'open') beginProjectOperation('open', blockedAttempt.manifestPath)
+      else beginProjectOperation('new', resolveProjectLayoutForRoot(blockedAttempt.rootDir).manifestPath, blockedAttempt.rootDir)
+      return
+    }
+    const attempt = lastProjectAttempt
+    if (attempt === undefined) return
+    if (attempt.kind === 'open') {
+      beginProjectOperation('open', attempt.manifestPath)
+    } else {
+      beginProjectOperation('new', resolveProjectLayoutForRoot(attempt.rootDir).manifestPath, attempt.rootDir)
+    }
+  }
+  const cancelCredentialGateProject = async (): Promise<void> => {
+    const manifestPath = profileSelection.project?.manifestPath
+    const stopFailure = await stopProjectHost()
+    projectCleanupBlocked = stopFailure !== undefined
+    if (quitting) return
+    if (stopFailure !== undefined) {
+      await showProjectWelcome({ view: projectStopFailureView('open', manifestPath, stopFailure), reload: true })
+      return
+    }
+    await showProjectWelcome({ reload: true })
+  }
+  const trackProjectTeardown = (task: Promise<void>): Promise<void> => {
+    const pending = task.catch((error: unknown) => {
+      console.error('desktop project welcome: returning to welcome failed', error)
+      reportFatal(error, 'renderer')
+    }).finally(() => { if (projectTeardown === pending) projectTeardown = undefined })
+    projectTeardown = pending
+    return pending
+  }
+  const backToProjectWelcome = async (): Promise<void> => {
+    const operation = activeProjectOperation
+    if (operation !== undefined) {
+      if (!operation.cancelled) {
+        operation.cancelled = true
+        operation.abort.abort()
+        // The user abandoned this attempt; a later cleanup retry returns to the launcher rather than reopening.
+        lastProjectAttempt = undefined
+        // The cleanup can publish a stop-failure view while the recents are read; never overwrite it.
+        const launcher = await readProjectWelcomeLauncher()
+        if (activeProjectOperation === operation && !operation.timedOut && projectWelcomeView.phase === 'loading') {
+          publishProjectWelcomeView(launcher)
+        }
+      }
+      return
+    }
+    if (profileSelection.project !== undefined && !enteredWorkspace) {
+      await trackProjectTeardown(cancelCredentialGateProject())
+      return
+    }
+    if (projectCleanupBlocked) {
+      if (await retryBlockedProjectCleanup()) await showProjectWelcome({ reload: true })
+      return
+    }
+    await resetProjectWelcomeLauncher()
+  }
+  const scheduleSettingsOpen = (): void => {
+    if (!pendingGlobalSettings || quitting || settingsVerifyTimer !== undefined) return
+    if (settingsOpenTimer !== undefined) clearTimeout(settingsOpenTimer)
+    if (settingsOpenAttempts >= 200) { pendingGlobalSettings = false; return }
+    settingsOpenAttempts += 1
+    settingsOpenTimer = setTimeout(() => {
+      settingsOpenTimer = undefined
+      if (!pendingGlobalSettings || quitting) return
+      if (shortcuts.openSettings()) {
+        settingsOpenRetries += 1
+        verifySettingsOpened()
+      } else scheduleSettingsOpen()
+    }, 100)
+  }
+  const verifySettingsOpened = (): void => {
+    if (!pendingGlobalSettings || quitting) return
+    settingsVerifyTimer = setTimeout(() => {
+      settingsVerifyTimer = undefined
+      if (!pendingGlobalSettings || quitting) return
+      const window = mainWindow
+      if (window === undefined || window.isDestroyed()) return
+      void window.webContents.executeJavaScript(
+        'Boolean(document.querySelector(\'[data-shortcut-modal="settings"]\'))', true,
+      ).then((open: boolean) => {
+        if (!pendingGlobalSettings || quitting) return
+        if (open) { pendingGlobalSettings = false; return }
+        // First-run onboarding can close a settings panel opened during initial mount; open it again afterwards.
+        if (settingsOpenRetries >= 4) { pendingGlobalSettings = false; return }
+        scheduleSettingsOpen()
+      }).catch((error: unknown) => {
+        console.warn('desktop project welcome: settings dialog verification failed', error)
+        pendingGlobalSettings = false
+      })
+    }, 1_800)
+  }
+  const startDefaultDesktopFromWelcome = (): void => {
+    if (quitting || shuttingDown || enteredWorkspace || activeProjectOperation !== undefined || updateInstallInProgress) return
+    if (profileSelection.project !== undefined) profileSelection.selectGlobal()
+    projectWelcomeShown = false
+    void startDefaultDesktop().catch(() => undefined)
+  }
+  const openGlobalSettingsFromWelcome = (): void => {
+    if (quitting || shuttingDown || enteredWorkspace || activeProjectOperation !== undefined || updateInstallInProgress) return
+    if (profileSelection.project !== undefined) profileSelection.selectGlobal()
+    pendingGlobalSettings = true
+    settingsOpenAttempts = 0
+    settingsOpenRetries = 0
+    projectWelcomeShown = false
+    void startDefaultDesktop().catch(() => undefined)
+  }
+  const showProjectWelcome = async (options?: {
+    readonly view?: ProjectWelcomeView
+    readonly reload?: boolean
+  }): Promise<void> => {
+    if (isQuitting()) return
+    const window = mainWindow ?? createMainWindow()
+    if (window.isDestroyed()) return
+    projectWelcomeShown = true
+    applyThemePreference(welcomeThemePreference())
+    const view = options?.view ?? await readProjectWelcomeLauncher()
+    publishProjectWelcomeView(view)
+    if (options?.reload === true || window.webContents.mainFrame.url !== projectWelcomePageUrl) {
+      await window.loadFile(projectWelcomePagePath)
+    }
+    if (isQuitting() || window.isDestroyed()) return
+    // Chromium keeps the current entry when clearing, so clear after the welcome document commits;
+    // clearing before loadFile would leave the old project page reachable through Back.
+    window.webContents.navigationHistory.clear()
+    publishProjectWelcomeView(projectWelcomeView)
+    window.show()
+  }
+  /** Assigned after the shared quit confirmation exists; the application menu invokes it only while a project is open. */
+  let closeProjectFromWorkspace: () => Promise<void> = () => Promise.resolve()
+
+  ipcMain.handle(PROJECT_WELCOME_IPC.bootstrap, (event) => {
+    assertProjectWelcomeSender(event)
+    return { locale: locale.id, messages: locale.messages, view: projectWelcomeView }
+  })
+  ipcMain.handle(PROJECT_WELCOME_IPC.chooseProjectFile, async (event) => { assertProjectWelcomeSender(event); await chooseProjectFile() })
+  ipcMain.handle(PROJECT_WELCOME_IPC.openRecent, async (event, manifestPath: unknown) => {
+    assertProjectWelcomeSender(event); await openRecentProject(manifestPath)
+  })
+  ipcMain.handle(PROJECT_WELCOME_IPC.createProject, async (event) => { assertProjectWelcomeSender(event); await createProject() })
+  ipcMain.handle(PROJECT_WELCOME_IPC.useDefaultDesktop, (event) => {
+    assertProjectWelcomeSender(event); startDefaultDesktopFromWelcome()
+  })
+  ipcMain.handle(PROJECT_WELCOME_IPC.openGlobalSettings, (event) => {
+    assertProjectWelcomeSender(event); openGlobalSettingsFromWelcome()
+  })
+  ipcMain.handle(PROJECT_WELCOME_IPC.back, async (event) => { assertProjectWelcomeSender(event); await backToProjectWelcome() })
+  ipcMain.handle(PROJECT_WELCOME_IPC.retry, async (event) => { assertProjectWelcomeSender(event); await retryProjectWelcome() })
 
   const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), defaultChannel)
   const initialChannel = await channelSettings.load()
@@ -786,8 +1372,14 @@ async function main(): Promise<void> {
       await workspaceRecovery
       await startup?.catch(() => undefined)
       const host = backend.host
-      if (host === undefined) throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
-      const warning = desktopUpdateWarning(locale.messages, await host.updateTasks('inspect'))
+      // With no Host the welcome page has no task owner to inspect. A confirmed installation is safe
+      // because nothing runs, so this state must not become a task-status failure.
+      const hostlessWelcome = (): boolean => projectWelcomeShown && !enteredWorkspace
+        && activeProjectOperation === undefined && profileSelection.project === undefined
+      if (host === undefined && !hostlessWelcome()) {
+        throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
+      }
+      const warning = host === undefined ? undefined : desktopUpdateWarning(locale.messages, await host.updateTasks('inspect'))
       const parent = currentDialogWindow()
       if (parent === undefined || !await prepareDesktopUpdateWindow(parent, locale.messages.updateFullscreenTimeout)) return false
       const ready = desktopUpdateReadyConfirmation(locale.messages, updates.state.version ?? '', process.platform)
@@ -806,20 +1398,23 @@ async function main(): Promise<void> {
       }
       // The update lock rejects new HTTP requests, including analytics intake.
       await track('desktop_upgrade_install_restart_click', {})
-      if (backend.host !== host) throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
+      if (backend.host !== host || (host === undefined && !hostlessWelcome())) {
+        throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
+      }
       // Freeze new moves only after confirmation and drain moves accepted while the dialog was open.
       appImagePathLocked = true
+      updateInstallInProgress = true
       try {
         if (launchIdentity) await appImageWork
-        const stillActive = await host.updateTasks('lock')
+        const stillActive = host === undefined ? null : await host.updateTasks('lock')
         mandatoryUI?.preparingRestart(stillActive !== null)
         // The embedded Platform document holds credentials issued by the Host that is about to stop.
         await platformView.closeAndWait()
         await disposeFileDrag().catch((error: unknown) => { console.error(error) })
-        requireCleanStop = true
+        requireCleanStop = host !== undefined
         updateStopFailure = undefined
         await Promise.all([backend.stop(), stopOperationReports()])
-        updateStoppedHost = true
+        updateStoppedHost = host !== undefined
         // The backend's async cleanup callback can assign this after the reset above.
         const stopFailure = updateStopFailure as DesktopHostUncleanExitError | undefined
         if (stopFailure !== undefined) throw new DesktopUpdatePreparationError('stop-failed', locale.messages.updateStopFailed, stopFailure.message)
@@ -829,11 +1424,13 @@ async function main(): Promise<void> {
       } catch (error) {
         operationReportsStopping = shuttingDown
         operationReportStop = undefined
-        if (!updateStoppedHost) await host.updateTasks('unlock').catch((unlockError: unknown) => { console.error(unlockError) })
+        if (!updateStoppedHost) await host?.updateTasks('unlock').catch((unlockError: unknown) => { console.error(unlockError) })
         throw error
       } finally {
         appImagePathLocked = false
         requireCleanStop = false
+        // A successful handoff keeps welcome actions frozen until the installer quits this process.
+        if (!shellInstallerOwnsQuit) updateInstallInProgress = false
       }
       return true
     },
@@ -898,8 +1495,16 @@ async function main(): Promise<void> {
   installMicrophonePermissions(session.defaultSession, () => mainWindow?.webContents)
   const shortcuts = installDesktopShortcuts(() => mainWindow, app.getPath('userData'),
     process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux', () => { refreshApplicationMenu() }, window => updateOverlays.input(window),
-    process.platform === 'linux' ? (window) => { dismissLinuxWindow(window, () => false) } : undefined)
-  app.on('will-quit', () => { shortcuts.dispose() })
+    process.platform === 'linux' ? (window) => { dismissLinuxWindow(window, () => false) } : undefined,
+    () => {
+      if (!pendingGlobalSettings) return
+      scheduleSettingsOpen()
+    })
+  app.on('will-quit', () => {
+    if (settingsOpenTimer !== undefined) clearTimeout(settingsOpenTimer)
+    if (settingsVerifyTimer !== undefined) clearTimeout(settingsVerifyTimer)
+    shortcuts.dispose()
+  })
 
   ipcMain.handle(DESKTOP_IPC.boot, async (event) => {
     assertDesktopSender(event, ['app'])
@@ -1336,6 +1941,17 @@ async function main(): Promise<void> {
       default: return { role: 'quit' }
     }
   }
+  /** Menu-only project lifecycle entry; the welcome page has no project to close. */
+  const projectCloseMenuItems = (): MenuItemConstructorOptions[] => {
+    if (!enteredWorkspace || profileSelection.project === undefined) return []
+    return [{
+      id: 'dsh-project-close',
+      label: currentDesktopLocale().messages.closeProjectMenu,
+      enabled: !isMandatory(),
+      accelerator: 'CmdOrCtrl+Shift+W',
+      click: () => { void closeProjectFromWorkspace() },
+    }]
+  }
   const applicationItems = (): MenuItemConstructorOptions[] => [
     process.platform === 'win32' || process.platform === 'linux'
       ? { label: currentDesktopLocale().messages.aboutMenu,
@@ -1344,6 +1960,7 @@ async function main(): Promise<void> {
     { type: 'separator' },
     shortcuts.settingsMenuItem(currentDesktopLocale().messages.settingsMenu,
       enteredWorkspace && !isMandatory(), () => { focusPrimaryWindow() }),
+    ...projectCloseMenuItems(),
     { type: 'separator' },
     { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
     ...process.platform === 'darwin' || process.platform === 'win32'
@@ -1370,7 +1987,11 @@ async function main(): Promise<void> {
   ]
   const refreshApplicationMenu = (): void => {
     const items = (): MenuItemConstructorOptions[] => {
-      if (process.platform === 'win32') return windowsDevToolsShortcuts
+      if (process.platform === 'win32') {
+        // The hidden item registers the project-close acceleration while the visible copy lives in the caption menu.
+        return [...windowsDevToolsShortcuts,
+          ...projectCloseMenuItems().map(item => ({ ...item, visible: false, acceleratorWorksWhenHidden: true }))]
+      }
       // The hidden Quit menu item registers Ctrl+Q for the custom Linux caption.
       if (process.platform === 'linux') return [...windowsDevToolsShortcuts, { ...quitMenuItem(), visible: false }]
       return [{
@@ -1414,6 +2035,49 @@ async function main(): Promise<void> {
     // Resize before GTK draws its 48 px message icon to avoid bilinear scaling from the full PNG.
     ...(process.platform === 'linux' ? { icon: nativeImage.createFromPath(applicationIconPath).resize({ width: 48, height: 48 }) } : {}),
   })
+
+  /** The project a close action may target right now; a call keeps the checks out of control-flow narrowing. */
+  const closeProjectTarget = (): ProjectHostContext | undefined => {
+    if (projectStopped() || recovery.active || isMandatory() || !enteredWorkspace) return undefined
+    if (activeProjectOperation !== undefined) return undefined
+    return profileSelection.project
+  }
+  closeProjectFromWorkspace = async (): Promise<void> => {
+    if (projectCloseRequest !== undefined) return projectCloseRequest
+    if (closeProjectTarget() === undefined) return
+    const close = (async () => {
+      const copy = {
+        title: locale.messages.closeProjectTitle,
+        confirm: locale.messages.closeProjectConfirm,
+        cancel: locale.messages.cancel,
+        activeTasks: locale.messages.closeProjectActiveTasks,
+        scheduledTasks: locale.messages.closeProjectScheduledTasks,
+        activeAndScheduledTasks: locale.messages.closeProjectActiveAndScheduledTasks,
+      }
+      if (!await quitConfirmation.confirm(copy)) return
+      if (closeProjectTarget() === undefined) return
+      const manifestPath = profileSelection.project?.manifestPath
+      const stopFailure = await stopProjectHost()
+      projectCleanupBlocked = stopFailure !== undefined
+      if (projectStopped()) return
+      enteredWorkspace = false
+      projectWelcomeShown = true
+      pendingGlobalSettings = false
+      if (settingsOpenTimer !== undefined) { clearTimeout(settingsOpenTimer); settingsOpenTimer = undefined }
+      if (settingsVerifyTimer !== undefined) { clearTimeout(settingsVerifyTimer); settingsVerifyTimer = undefined }
+      refreshApplicationMenu()
+      if (stopFailure !== undefined) {
+        await showProjectWelcome({ view: projectStopFailureView('open', manifestPath, stopFailure), reload: true })
+        return
+      }
+      await showProjectWelcome({ reload: true })
+    })().catch((error: unknown) => {
+      console.error('desktop project welcome: closing the project failed', error)
+      reportFatal(error, 'renderer')
+    }).finally(() => { if (projectCloseRequest === close) projectCloseRequest = undefined })
+    projectCloseRequest = close
+    return close
+  }
 
   if (process.platform === 'win32' || process.platform === 'linux') {
     ipcMain.handle(DESKTOP_IPC.windowsMenu, (event, name: unknown, x: unknown, y: unknown) => {
@@ -1529,7 +2193,7 @@ async function main(): Promise<void> {
     window.once('closed', () => { ipcMain.removeListener(DESKTOP_IPC.linuxCaption, caption) })
   }
   const createMainWindow = (): BrowserWindow => {
-    const window = createWindow(appPreload, false, true)
+    const window = createWindow(appPreload, false, true, [`--dsh-shell-locale=${locale.id}`])
     mainWindow = window
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
@@ -1587,22 +2251,28 @@ async function main(): Promise<void> {
     })
     return window
   }
-  const enterWorkspace = async ({ activate = true }: { activate?: boolean } = {}): Promise<void> => {
-    if (quitting) return
+  const enterWorkspace = async ({ activate = true, cancel }: {
+    activate?: boolean
+    /** Aborts the entry while its page load is still pending; nothing is committed afterwards. */
+    cancel?: () => boolean
+  } = {}): Promise<void> => {
+    if (quitting || cancel?.()) return
     const window = mainWindow ?? createMainWindow()
     await navigateMain(applicationUrl)
-    if (isQuitting() || recovery.active || window.isDestroyed()) return
+    if (isQuitting() || recovery.active || window.isDestroyed() || cancel?.()) return
     if (process.platform === 'win32') window.setBackgroundColor(chromeFallbackFill())
     if (activate) window.show()
     else window.showInactive()
     const wasInWorkspace = enteredWorkspace
     enteredWorkspace = true
+    projectWelcomeShown = false
     if (!wasInWorkspace) refreshApplicationMenu()
     if (welcomeWindow !== undefined) {
       welcomeWindow.close()
       window.webContents.send(DESKTOP_IPC.enterWorkspace)
     }
     welcomeWindow = undefined
+    if (pendingGlobalSettings) scheduleSettingsOpen()
     if (raiseAfterUpdate) {
       raiseAfterUpdate = false
       window.moveTop()
@@ -1613,8 +2283,9 @@ async function main(): Promise<void> {
     }
   }
   let openingWelcome: Promise<void> | undefined
-  const showWelcome = (): Promise<void> => {
-    if (quitting) return Promise.resolve()
+  const showWelcome = (cancel?: () => boolean): Promise<void> => {
+    if (quitting || cancel?.()) return Promise.resolve()
+    projectWelcomeShown = false
     if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) {
       if (!welcomeWindow.isVisible()) void track('auth_page_view', {})
       welcomeWindow.show()
@@ -1664,32 +2335,37 @@ async function main(): Promise<void> {
       })
       window.once('closed', () => {
         if (welcomeWindow === window) welcomeWindow = undefined
-        if (enteredWorkspace || recovery.active || (process.platform === 'linux' && (quitting || shellInstallerOwnsQuit || sessionEnding))) return
+        if (enteredWorkspace || recovery.active || projectWelcomeShown || cancelledWelcomeWindows.has(window)
+          || (process.platform === 'linux' && (quitting || shellInstallerOwnsQuit || sessionEnding))) return
         // Nothing runs before the workspace opens. macOS keeps the Dock convention and drops the
         // unused main window so the next activation rebuilds the welcome; elsewhere the close quits.
         if (process.platform === 'darwin') mainWindow?.destroy()
         else app.quit()
       })
-      if (isQuitting() || recovery.active || enteredWorkspace) window.close()
+      if (isQuitting() || recovery.active || enteredWorkspace || cancel?.()) {
+        cancelledWelcomeWindows.add(window)
+        window.close()
+      }
       else mainWindow?.hide()
     })().finally(() => { openingWelcome = undefined })
     return openingWelcome
   }
-  const openInitialWindow = async (): Promise<void> => {
-    if (quitting || recovery.active) return
+  const openInitialWindow = async (cancel?: () => boolean): Promise<void> => {
+    if (quitting || recovery.active || cancel?.()) return
     const state = await readWelcomeState()
-    if (isQuitting() || backend.state.phase !== 'ready') return
-    nativeTheme.themeSource = state.themePreference
+    if (isQuitting() || backend.state.phase !== 'ready' || cancel?.()) return
+    applyThemePreference(state.themePreference)
     locale = resolveDesktopStartupLocale(state.localePreference, systemLanguages)
     writeDesktopLocaleCache(app.getPath('userData'), locale.id)
     windowsLanguage = locale.id
     refreshApplicationMenu()
+    if (cancel?.()) return
     if (!enteredWorkspace && needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey })) {
       // A later login must retain its own activation policy instead of replaying startup focus.
       raiseAfterUpdate = false
-      await showWelcome()
+      await showWelcome(cancel)
     } else {
-      await enterWorkspace()
+      await enterWorkspace(cancel === undefined ? {} : { cancel })
     }
   }
   if (process.platform === 'linux' && app.isPackaged && process.env.APPIMAGE) {
@@ -1711,11 +2387,15 @@ async function main(): Promise<void> {
     const window = welcomeWindow ?? mainWindow
     if (window === undefined || window.isDestroyed()) {
       try { createMainWindow() } catch (error) { reportFatal(error, 'main'); return }
-      void (backend.state.phase === 'ready' ? openInitialWindow() : navigateMain(applicationUrl)).catch((error: unknown) => { reportFatal(error, 'main') })
+      let resume: Promise<void>
+      if (backend.state.phase === 'ready') resume = openInitialWindow()
+      else if (projectWelcomeShown) resume = showProjectWelcome()
+      else resume = navigateMain(applicationUrl)
+      void resume.catch((error: unknown) => { reportFatal(error, 'main') })
       return
     }
     // Startup and sign-out select the visible window before activation may reveal the workspace.
-    if (window === mainWindow && !enteredWorkspace) return
+    if (window === mainWindow && !enteredWorkspace && !projectWelcomeShown) return
     pendingLinuxCloses.delete(window)
     if (window.isMinimized()) window.restore()
     else if (secondLaunch && process.platform === 'linux' && app.commandLine.getSwitchValue('ozone-platform') === 'wayland'
@@ -1743,6 +2423,8 @@ async function main(): Promise<void> {
   const finishQuit = (): void => {
     quitting = true
     shuttingDown = true
+    // Pending preparation must not delay the quit: stop() will wait only for the cancelled start to observe it.
+    activeProjectOperation?.abort.abort()
     updateJournal?.action('quit-requested')
     quitConfirmation.dispose()
     backgroundNotice?.dispose()
@@ -1784,10 +2466,17 @@ async function main(): Promise<void> {
       if (approved) { finishQuit(); return }
       // Keep a live Linux welcome window hidden or minimized when a tray quit is cancelled.
       if (process.platform === 'linux' && welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) return
-      if (!enteredWorkspace && !recovery.active) void showWelcome().catch((error: unknown) => { reportFatal(error, 'main') })
+      if (!enteredWorkspace && !recovery.active) {
+        if (projectWelcomeShown) {
+          const window = mainWindow
+          if (window !== undefined && !window.isDestroyed()) { window.show(); window.focus() }
+        } else void showWelcome().catch((error: unknown) => { reportFatal(error, 'main') })
+      }
     }).catch((error: unknown) => { console.error(error); if (!quitting && !shellInstallerOwnsQuit) finishQuit() })
   })
 
+  // Apply the persisted official appearance before the first window measures its caption colors.
+  applyThemePreference(welcomeThemePreference())
   mainWindow = createMainWindow()
   if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
   const developmentPolicy = app.isPackaged ? undefined : process.env.DSH_DESKTOP_MANDATORY_UPDATE_CONFIG
@@ -1837,7 +2526,7 @@ async function main(): Promise<void> {
     }).catch((error: unknown) => { console.error(error) })
   }
   automaticCheck()
-  await reconcileBackend().catch(() => undefined)
+  await showProjectWelcome().catch((error: unknown) => { reportFatal(error, 'main') })
   // Window lifecycle callbacks run while backend startup is pending.
   if (isQuitting()) return
   const window = currentMainWindow()

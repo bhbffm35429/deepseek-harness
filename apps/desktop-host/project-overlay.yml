@@ -1,0 +1,11 @@
+# Project Host data roots. This overlay is the final --patch layer, after $DSH_HOME/cordis.patch.yml.
+# The expressions read the launch environment; a missing DSHS_PROJECT_HOME fails the Host startup.
+- id: session-persistence-jsonl
+  config:
+    root: !!js "(() => { const root = process.env.DSHS_PROJECT_HOME; if (!root) throw new Error('DSHS_PROJECT_HOME is required for a project Host'); return root + '/sessions' })()"
+- id: storage-json
+  config:
+    root: !!js "(() => { const root = process.env.DSHS_PROJECT_HOME; if (!root) throw new Error('DSHS_PROJECT_HOME is required for a project Host'); return root + '/storages' })()"
+- id: attachment-local
+  config:
+    dshHome: !!js "(() => { const root = process.env.DSHS_PROJECT_HOME; if (!root) throw new Error('DSHS_PROJECT_HOME is required for a project Host'); return root })()"

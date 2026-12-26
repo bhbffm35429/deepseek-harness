@@ -7,6 +7,22 @@ import type { DesktopLocale, DesktopMessages } from './locale.ts'
 /** Locale key of the explanation shown before quitting, or none when quitting interrupts nothing. */
 export type DesktopQuitPrompt = Extract<keyof DesktopMessages, 'quitActiveTasks' | 'quitScheduledTasks' | 'quitActiveAndScheduledTasks'> | undefined
 
+/** Localized copy for one confirmation, so another destructive action can reuse the same task inspection. */
+export interface DesktopQuitConfirmationCopy {
+  /** Dialog title. */
+  readonly title: string
+  /** Label of the confirming button. */
+  readonly confirm: string
+  /** Label of the cancelling button. */
+  readonly cancel: string
+  /** Detail when only running tasks would be interrupted. */
+  readonly activeTasks: string
+  /** Detail when only scheduled tasks would be affected. */
+  readonly scheduledTasks: string
+  /** Detail when running and scheduled tasks would be affected. */
+  readonly activeAndScheduledTasks: string
+}
+
 /**
  * Choose the confirmation copy for one inspection result.
  * @param inspection - Host answer, or `unknown` when the inspection failed or missed its deadline.
@@ -45,15 +61,16 @@ export class DesktopQuitConfirmation {
   /**
    * Decide whether the quit may proceed. The inspection runs once per decision; work that starts or ends
    * while the confirmation is open does not change its copy, and approval never re-inspects.
+   * @param copy - Copy for an action that reuses the quit task inspection, such as closing a project.
    * @returns true to quit now, false when the user cancelled.
    */
-  confirm(): Promise<boolean> {
+  confirm(copy?: DesktopQuitConfirmationCopy): Promise<boolean> {
     if (this.disposed) return Promise.resolve(false)
     if (this.pending !== undefined) {
       this.options.focus()
       return this.pending
     }
-    const pending = this.decide().finally(() => { if (this.pending === pending) this.pending = undefined })
+    const pending = this.decide(copy).finally(() => { if (this.pending === pending) this.pending = undefined })
     this.pending = pending
     return pending
   }
@@ -65,7 +82,7 @@ export class DesktopQuitConfirmation {
    */
   dispose(): void { this.disposed = true }
 
-  private async decide(): Promise<boolean> {
+  private async decide(copy?: DesktopQuitConfirmationCopy): Promise<boolean> {
     const inspection = this.options.inspect()
     if (inspection === undefined) return true
     const prompt = resolveDesktopQuitPrompt(await inspection.catch((error: unknown) => {
@@ -75,6 +92,17 @@ export class DesktopQuitConfirmation {
     if (this.disposed) return false
     if (prompt === undefined) return true
     const { messages } = this.options.locale()
+    const labels = copy ?? {
+      title: messages.quitTitle,
+      confirm: messages.quit,
+      cancel: messages.cancel,
+      activeTasks: messages.quitActiveTasks,
+      scheduledTasks: messages.quitScheduledTasks,
+      activeAndScheduledTasks: messages.quitActiveAndScheduledTasks,
+    }
+    let detail = labels.activeAndScheduledTasks
+    if (prompt === 'quitActiveTasks') detail = labels.activeTasks
+    else if (prompt === 'quitScheduledTasks') detail = labels.scheduledTasks
     const platform = this.options.platform ?? process.platform
     const branded = platform === 'win32' || platform === 'linux'
     // Button order follows each platform: macOS lays buttons out right-to-left from index 0, so
@@ -83,9 +111,9 @@ export class DesktopQuitConfirmation {
       type: branded ? 'none' : 'warning',
       ...(branded && this.options.icon !== undefined ? { icon: this.options.icon } : {}),
       title: platform === 'linux' ? '' : messages.aboutProduct,
-      message: messages.quitTitle,
-      detail: messages[prompt],
-      buttons: [messages.quit, messages.cancel],
+      message: labels.title,
+      detail,
+      buttons: [labels.confirm, labels.cancel],
       defaultId: 0,
       cancelId: 1,
       noLink: true,

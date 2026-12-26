@@ -110,4 +110,22 @@ describe('DesktopQuitConfirmation', () => {
     answered.resolve({ response: 0, checkboxChecked: false })
     expect(await pending).toBe(false)
   })
+
+  it('uses supplied action copy while keeping the Host task inspection', async () => {
+    const inspected = vi.fn(async () => ({ activeTasks: true, scheduledTasks: false }))
+    const f = setup('win32', inspected)
+    f.answer(0)
+    expect(await f.confirmation.confirm({
+      title: 'Close this project?', confirm: 'Close Project', cancel: 'Cancel',
+      activeTasks: 'Running tasks in this project will be interrupted.',
+      scheduledTasks: 'Scheduled tasks will not run.',
+      activeAndScheduledTasks: 'Running and scheduled tasks are affected.',
+    })).toBe(true)
+    expect(inspected).toHaveBeenCalledOnce()
+    expect(f.shown).toEqual([expect.objectContaining({
+      message: 'Close this project?',
+      detail: 'Running tasks in this project will be interrupted.',
+      buttons: ['Close Project', 'Cancel'],
+    })])
+  })
 })

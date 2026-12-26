@@ -11,6 +11,8 @@ import { syncNativeTheme } from './preload-theme.ts'
 import { installWorkspaceCaption } from './preload-caption.ts'
 import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
 import { createDesktopBrowserBridge } from './preload-browser.ts'
+import { installLinuxCaption } from './linux-caption.ts'
+import { PROJECT_WELCOME_IPC, type ProjectWelcomeApi, type ProjectWelcomeBootstrap, type ProjectWelcomeView } from './project-welcome-api.ts'
 import type { FileDragHandle } from '@deepseek-ai/dsh-util-file-drag'
 import { createSharedTextureClientExport } from './shared-texture/preload.ts'
 
@@ -126,6 +128,30 @@ if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
     setBounds: (bounds: { x: number; y: number; width: number; height: number }) => ipcRenderer.invoke(PLATFORM_IPC.bounds, bounds),
     close: () => ipcRenderer.invoke(PLATFORM_IPC.close),
   })
+}
+
+if (location.protocol === 'file:' && location.pathname.endsWith('/project-welcome.html')) {
+  const api: ProjectWelcomeApi = {
+    bootstrap: () => ipcRenderer.invoke(PROJECT_WELCOME_IPC.bootstrap) as Promise<ProjectWelcomeBootstrap>,
+    onState: (listener) => {
+      const receive = (_event: Electron.IpcRendererEvent, view: ProjectWelcomeView): void => { listener(view) }
+      ipcRenderer.on(PROJECT_WELCOME_IPC.state, receive)
+      return () => { ipcRenderer.removeListener(PROJECT_WELCOME_IPC.state, receive) }
+    },
+    chooseProjectFile: () => ipcRenderer.invoke(PROJECT_WELCOME_IPC.chooseProjectFile) as Promise<void>,
+    openRecent: (manifestPath: string) => ipcRenderer.invoke(PROJECT_WELCOME_IPC.openRecent, manifestPath) as Promise<void>,
+    createProject: () => ipcRenderer.invoke(PROJECT_WELCOME_IPC.createProject) as Promise<void>,
+    useDefaultDesktop: () => ipcRenderer.invoke(PROJECT_WELCOME_IPC.useDefaultDesktop) as Promise<void>,
+    openGlobalSettings: () => ipcRenderer.invoke(PROJECT_WELCOME_IPC.openGlobalSettings) as Promise<void>,
+    back: () => ipcRenderer.invoke(PROJECT_WELCOME_IPC.back) as Promise<void>,
+    retry: () => ipcRenderer.invoke(PROJECT_WELCOME_IPC.retry) as Promise<void>,
+  }
+  contextBridge.exposeInMainWorld('dshProjectWelcome', api)
+  if (process.platform === 'linux') {
+    const prefix = '--dsh-shell-locale='
+    const welcomeLocale = process.argv.find(argument => argument.startsWith(prefix))?.slice(prefix.length)
+    installLinuxCaption(welcomeLocale)
+  }
 }
 
 markDocumentPlatform()

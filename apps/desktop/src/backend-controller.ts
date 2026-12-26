@@ -63,13 +63,16 @@ export class DesktopBackendController<Host extends DesktopBackendHost> {
     if (this.pending !== undefined) return this.pending
     if (this.current.phase === 'ready') return Promise.resolve()
     const previous = this.attempt
-    const attempt: Attempt<Host> = { cancelled: false, ...(previous?.cleanup === undefined ? {} : { cleanup: previous.cleanup }) }
+    const attempt: Attempt<Host> = { cancelled: false }
     this.attempt = attempt
     this.update({ phase: 'starting' })
+    let previousDrained = previous === undefined
     const pending = Promise.resolve().then(async () => {
       try {
-        await previous?.cleanup
-        delete attempt.cleanup
+        // A previous Host must exit before another one can be created. A failed cleanup leaves that
+        // attempt as the blocker; a retry asks its Host to stop again instead of overlapping it.
+        if (previous !== undefined) await this.cleanup(previous)
+        previousDrained = true
         if (attempt.cancelled) return
         await prepare()
         // stop() can cancel this attempt while preparation is pending.
@@ -86,8 +89,15 @@ export class DesktopBackendController<Host extends DesktopBackendHost> {
         const cancelled = attempt.cancelled
         attempt.cancelled = true
         let failure = error
-        try { await this.cleanup(attempt) } catch (cleanupError) {
-          if (cleanupError !== error) failure = new AggregateError([error, cleanupError], 'desktop backend startup and cleanup failed')
+        if (attempt.host !== undefined) {
+          try { await this.cleanup(attempt) } catch (cleanupError) {
+            if (cleanupError !== error) failure = new AggregateError([error, cleanupError], 'desktop backend startup and cleanup failed')
+          }
+        }
+        // Failing to finish the previous Host's cleanup keeps that attempt as the blocker: no
+        // later start may create another Host while the old child may still be alive.
+        if (this.attempt === attempt && attempt.host === undefined && !previousDrained && previous?.host !== undefined) {
+          this.attempt = previous
         }
         if (!cancelled) this.update(errorState(failure))
         throw failure
@@ -113,7 +123,10 @@ export class DesktopBackendController<Host extends DesktopBackendHost> {
     ]).then((results) => {
       const cleanup = results[0]
       if (cleanup.status === 'rejected') throw cleanup.reason
-      if (this.attempt === attempt) this.attempt = undefined
+      if (this.attempt === attempt) { this.attempt = undefined; return }
+      // A cancelled start may have restored the previous attempt as the blocker after its cleanup failed.
+      const pendingResult = results[1]
+      if (this.attempt?.host !== undefined && pendingResult.status === 'rejected') throw pendingResult.reason
     }).finally(() => { if (this.stopping === stopping) this.stopping = undefined })
     this.stopping = stopping
     return stopping
@@ -130,7 +143,11 @@ export class DesktopBackendController<Host extends DesktopBackendHost> {
 
   private cleanup(attempt: Attempt<Host>): Promise<void> {
     if (attempt.cleanup === undefined) {
-      attempt.cleanup = Promise.resolve().then(async () => { await attempt.host?.stop() })
+      const pending = Promise.resolve().then(async () => { await attempt.host?.stop() })
+      attempt.cleanup = pending
+      // A failed stop must stay retryable: the Host handle is still required to prove process exit.
+      void pending.catch(() => { if (attempt.cleanup === pending) delete attempt.cleanup })
+      return pending
     }
     return attempt.cleanup
   }

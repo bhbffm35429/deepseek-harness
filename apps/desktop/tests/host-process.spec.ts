@@ -466,6 +466,22 @@ process.send({ type: 'starting', runId: randomUUID() })
     expect(await response.json()).toEqual({ runtime, profile, cwd: realpathSync(profile), nodePath: '/custom', registry: 'https://registry.example.test/', nodeOptions: '--no-warnings', runAsNode: '1', internals: true, privateAuth: true })
   })
 
+  it('runs the child in an explicit project cwd while keeping the profile argument separate', async () => {
+    const runtime = projectWithHost()
+    const profile = mkdtempSync(join(tmpdir(), 'desktop-external-profile-'))
+    const projectRoot = mkdtempSync(join(tmpdir(), 'desktop-project-root-'))
+    roots.push(profile, projectRoot)
+    const host = new DesktopHostProcess(process.execPath, runtime, profile, { cwd: projectRoot, environment: process.env })
+    hosts.push(host)
+    const { url } = await host.start()
+    const response = await fetch(url)
+    const body = await response.json() as { runtime: string; profile: string; cwd: string }
+    expect(body.runtime).toBe(runtime)
+    expect(body.profile).toBe(profile)
+    expect(realpathSync(body.cwd)).toBe(realpathSync(projectRoot))
+    await host.stop()
+  })
+
   it.each([
     ["process.send({ type: 'fatal', message: 'startup failed' }); process.disconnect()", 'startup failed'],
     ["process.send({ type: 'ready', url: 4 })", 'invalid IPC event'],

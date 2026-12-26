@@ -14,12 +14,14 @@ import { DESKTOP_IPC, assertDesktopSender } from './ipc.ts'
  * @param updateMenu - rebuild the application menu when a menu shortcut accelerator or availability changes.
  * @param overlayInput - Current shell-owned input blocking state for the product window.
  * @param closeWindow - Window action after the renderer finds no page to close.
+ * @param onSettingsAvailable - Called after each accepted snapshot that includes the settings command.
  * @returns menu construction, editor key delivery, window attachment, and teardown operations.
  */
 export function installDesktopShortcuts(
   getWindow: () => BrowserWindow | undefined, userData: string, platform: ShortcutPlatform, updateMenu: () => void,
   overlayInput: (window: BrowserWindow) => { readonly revision: number; readonly blocked: boolean },
   closeWindow: (window: BrowserWindow) => void = (window) => { window.close() },
+  onSettingsAvailable?: () => void,
 ): {
   fileMenu(labels: { fileMenu: string; closePage: string }): MenuItemConstructorOptions
   settingsMenuItem(label: string, available?: boolean, focusWindow?: () => void): MenuItemConstructorOptions
@@ -38,6 +40,11 @@ export function installDesktopShortcuts(
    * @returns idempotent listener disposer.
    */
   attachGuest(window: BrowserWindow, guest: WebContents, name: DesktopBrowserLeaseId): () => void
+  /**
+   * Invoke the product window's settings command when it is registered and accepting menu input.
+   * @returns whether the command was delivered to the current product window.
+   */
+  openSettings(): boolean
   dispose(): void
 } {
   let definitions: readonly ShortcutDefinition[] = []
@@ -79,6 +86,9 @@ export function installDesktopShortcuts(
       || wasSettingsEnabled !== settingsEnabled
       || previousClose !== menuAccelerator(closeBinding)
       || previousSettings !== menuAccelerator(settingsBinding)) updateMenu()
+    if (settingsEnabled) {
+      try { onSettingsAvailable?.() } catch (error) { console.error('desktop shortcuts: settings availability listener failed', error) }
+    }
     const window = getWindow()
     if (window !== undefined && !window.isDestroyed() && window.webContents.mainFrame.url.startsWith('dsh-app://app/')) {
       window.webContents.send(DESKTOP_IPC.shortcutsChanged, snapshot)
@@ -293,6 +303,15 @@ export function installDesktopShortcuts(
     },
     attach(window) { attachInput(window, window.webContents) },
     attachGuest: attachInput,
+    openSettings() {
+      if (!settingsEnabled || revision === undefined || recording) return false
+      const window = getWindow()
+      if (window === undefined || window.isDestroyed() || !window.isEnabled() || overlayInput(window).blocked) return false
+      window.webContents.send(DESKTOP_IPC.shortcutsInput, {
+        kind: 'menu', commandId: 'settings.open', revision,
+      })
+      return true
+    },
     dispose() {
       for (const dispose of disposers) dispose()
       persistence.dispose()

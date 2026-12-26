@@ -197,6 +197,8 @@ export class DesktopHostFatalError extends Error {
 export interface DesktopHostProcessOptions {
   /** Loopback inspector port for workspace development. */
   readonly inspectPort?: number | undefined
+  /** Child working directory; defaults to the Desktop profile directory. */
+  readonly cwd?: string | undefined
   /** Environment inherited by the Host and its plugin subprocesses. Defaults to the current process environment. */
   readonly environment?: NodeJS.ProcessEnv
   /** Dependency payload exposed to the profile as `DSH_PRIMARY_RUNTIME`. */
@@ -240,7 +242,7 @@ export class DesktopHostProcess {
   /**
    * @param node - Absolute Electron executable in Node mode.
    * @param runtimeDir - Immutable packages carried by the current application.
-   * @param projectDir - Desktop plugin profile and child working directory.
+   * @param projectDir - Desktop plugin profile; the child working directory defaults to it.
    * @param options - Launch configuration and listeners for this child.
    */
   constructor(
@@ -257,7 +259,7 @@ export class DesktopHostProcess {
   async start(): Promise<DesktopHostReady> {
     if (this.child !== undefined) return this.readyPromise
     const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
-    const { inspectPort, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
+    const { inspectPort, cwd, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
     const child = spawn(this.node, [
       '--expose-internals',
       ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
@@ -269,7 +271,7 @@ export class DesktopHostProcess {
       ...packageManager === undefined ? [] : [packageManager.pnpm, packageManager.nodeBin],
       ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),
     ], {
-      cwd: this.projectDir,
+      cwd: cwd ?? this.projectDir,
       env: desktopNodeEnvironment(this.node, undefined, environment),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })

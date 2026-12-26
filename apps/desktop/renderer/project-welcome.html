@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<title>DSHs</title>
+<link rel="stylesheet" href="../lib/welcome/design-platform.css">
+<link rel="stylesheet" href="project-welcome.css">
+</head>
+<body data-state="loading">
+<script src="shell-theme.js"></script>
+<div class="window-drag" aria-hidden="true"></div>
+<div class="shell">
+<header><h1 class="app-title">DSHs</h1></header>
+<main class="content">
+  <section class="start" aria-labelledby="startTitle">
+    <h2 class="section-title" id="startTitle" data-i18n="projectWelcomeStart"></h2>
+    <label class="search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"></circle><path d="m15 15 4.5 4.5"></path></svg>
+      <input id="search" type="search" autocomplete="off">
+    </label>
+    <p class="hint" data-i18n="projectWelcomeHint"></p>
+    <ul class="recent-list" id="recentList"></ul>
+    <p class="recent-empty" id="recentEmpty"></p>
+    <div class="notice" id="notice" role="status" aria-live="polite"></div>
+  </section>
+  <nav class="quick" id="quickActions">
+    <button class="quick-item" id="newBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="projectWelcomeNew"></span></button>
+    <button class="quick-item" id="openBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5h6l2 2h9v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 7.5V5.8a1.3 1.3 0 0 1 1.3-1.3h4.2l2 2h7.2a1.3 1.3 0 0 1 1.3 1.3v1.7"/></svg><span data-i18n="projectWelcomeOpen"></span></button>
+    <div class="quick-sep" role="presentation"></div>
+    <button class="quick-item" id="settingsBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.04 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.95 19.36a1.7 1.7 0 0 0-1.87.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.04H3v-4h.04A1.7 1.7 0 0 0 4.6 8.92a1.7 1.7 0 0 0-.34-1.87l-.06-.06 2.83-2.83.06.06a1.7 1.7 0 0 0 1.87.34A1.7 1.7 0 0 0 10 3.04V3h4v.04a1.7 1.7 0 0 0 1.04 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06 2.83 2.83-.06.06a1.7 1.7 0 0 0-.34 1.87A1.7 1.7 0 0 0 20.96 10H21v4h-.04A1.7 1.7 0 0 0 19.4 15Z"></path></svg><span data-i18n="projectWelcomeSettings"></span></button>
+  </nav>
+</main>
+
+<section class="fullstate loading-view" aria-live="polite">
+  <div class="ring" aria-hidden="true"></div>
+  <h2 id="loadingTitle"></h2>
+  <p id="loadingDescription"></p>
+  <div class="statepath" id="loadingPath" hidden></div>
+  <div class="state-actions"><button class="smallbtn" type="button" id="loadingBack" data-i18n="projectWelcomeBack"></button></div>
+</section>
+
+<section class="fullstate error-view" role="alert">
+  <div class="error-mark" aria-hidden="true">!</div>
+  <h2 id="errorTitle"></h2>
+  <p id="errorDescription"></p>
+  <div class="error-detail" id="errorDetail"></div>
+  <div class="state-actions"><button class="smallbtn primary" type="button" id="errorBack" data-i18n="projectWelcomeErrorBack"></button><button class="smallbtn" type="button" id="errorRetry" data-i18n="projectWelcomeRetry"></button></div>
+</section>
+<button class="default-home" id="defaultHomeBtn" type="button" data-i18n="projectWelcomeUseDefault"></button>
+</div>
+<template id="recentItemTemplate">
+  <li><button class="recent-item" type="button">
+    <span class="proj-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3.5 7h6l2 2h9v9.5h-17z"/></svg></span>
+    <span class="proj-copy"><span class="proj-name"></span><span class="proj-path"></span></span>
+    <span class="proj-time"></span>
+  </button></li>
+</template>
+<script src="project-welcome.js" defer></script>
+</body>
+</html>
