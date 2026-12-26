@@ -1,6 +1,6 @@
 /** Packaged runtime HTTP authentication and Office skill probe results. */
 
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import * as fs from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -9,7 +9,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import * as Connection from '@deepseek-ai/dsh-client-connection'
 import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { assertOfficeSkillsLoadable, smokeDesktopRuntime } from '../scripts/smoke-runtime.ts'
+import { assertOfficeSkillsLoadable, removeLeftoverSmokePlugin, smokeDesktopRuntime } from '../scripts/smoke-runtime.ts'
 import { runtimeFixture } from './runtime-fixture.ts'
 
 const boundary = vi.hoisted(() => ({
@@ -17,6 +17,7 @@ const boundary = vi.hoisted(() => ({
   stop: vi.fn(async () => {}),
   run: vi.fn<(_executable: string, _args: string[], _options: { cwd?: string }) => Promise<{ stdout: string; stderr: string }>>(),
 }))
+const fsBoundary = vi.hoisted(() => ({ lstatENOENT: new Set<string>() }))
 vi.mock('../src/host-process.ts', () => ({
   DesktopHostProcess: class {
     start = boundary.start
@@ -28,9 +29,21 @@ vi.mock('node:child_process', async (importOriginal) => {
   return { ...await importOriginal<typeof import('node:child_process')>(),
     execFile: Object.assign(vi.fn(), { [promisify.custom]: boundary.run }) }
 })
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  return {
+    ...actual,
+    lstatSync: (...args: Parameters<typeof actual.lstatSync>) => {
+      if (fsBoundary.lstatENOENT.has(String(args[0]))) {
+        throw Object.assign(new Error('simulated ENOENT'), { code: 'ENOENT' })
+      }
+      return actual.lstatSync(...args)
+    },
+  }
+})
 afterEach(() => {
   boundary.start.mockReset()
-  boundary.stop.mockClear()
+  boundary.stop.mockReset()
   boundary.run.mockReset()
   vi.restoreAllMocks()
 })
@@ -40,7 +53,7 @@ const loadedSkills = [
 ]
 
 it('uses the private readiness Cookie for every packaged runtime HTTP probe', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-smoke-auth-'))
+  const root = fs.mkdtempSync(join(tmpdir(), 'dsh-smoke-auth-'))
   const ctx = new Context()
   onTestFinished(async () => {
     await ctx.fiber.dispose()
@@ -52,8 +65,8 @@ it('uses the private readiness Cookie for every packaged runtime HTTP probe', as
   const runtime = runtimeFixture(join(root, 'payload'))
   const resources = join(root, 'runtime')
   const primary = join(resources, 'primary-runtime')
-  mkdirSync(primary, { recursive: true })
-  writeFileSync(join(primary, 'runtime.json'), JSON.stringify({
+  fs.mkdirSync(primary, { recursive: true })
+  fs.writeFileSync(join(primary, 'runtime.json'), JSON.stringify({
     desktopVersion: '1.0.0', platform: process.platform, arch: process.arch,
     python: '3.12.0', pythonPackages: {},
   }))
@@ -88,23 +101,29 @@ it('uses the private readiness Cookie for every packaged runtime HTTP probe', as
   boundary.run.mockImplementation(async (_executable, args, options) => {
     if (options.cwd === undefined) {
       const home = args.at(-1)!
-      for (const extension of ['docx', 'xlsx', 'pptx']) writeFileSync(join(home, `input.${extension}`), 'fixture')
+      for (const extension of ['docx', 'xlsx', 'pptx']) fs.writeFileSync(join(home, `input.${extension}`), 'fixture')
     } else {
       const home = options.cwd
       smokeHome = home
       const installed = join(home, 'profiles', 'desktop', 'node_modules', 'desktop-installed-smoke-plugin')
-      if (args.includes('add')) cpSync(join(home, 'desktop-installed-smoke-plugin'), installed, { recursive: true })
+      if (args.includes('add')) fs.cpSync(join(home, 'desktop-installed-smoke-plugin'), installed, { recursive: true })
       else {
         if (!args.includes('remove') || !isAbsolute(home) || dirname(home) !== resolve(tmpdir())
           || !basename(home).startsWith('dsh-desktop-smoke-')) throw new Error('unexpected package-manager fixture operation')
-        expect(readFileSync(join(installed, 'index.js'), 'utf8')).toContain('installed plugin ready')
+        expect(fs.readFileSync(join(installed, 'index.js'), 'utf8')).toContain('installed plugin ready')
         // pnpm on Windows can leave the installed directory as a junction to the removed source.
-        rmSync(installed, { recursive: true })
-        rmSync(join(home, 'desktop-installed-smoke-plugin'), { recursive: true })
-        symlinkSync(join(home, 'desktop-installed-smoke-plugin'), installed, process.platform === 'win32' ? 'junction' : 'dir')
+        fs.rmSync(installed, { recursive: true })
+        fs.rmSync(join(home, 'desktop-installed-smoke-plugin'), { recursive: true })
+        fs.symlinkSync(join(home, 'desktop-installed-smoke-plugin'), installed, process.platform === 'win32' ? 'junction' : 'dir')
       }
     }
     return { stdout: '', stderr: '' }
+  })
+  boundary.stop.mockImplementation(async () => {
+    // The Host's /desktop-smoke-install operation can install the local plugin again after the
+    // CLI-remove cleanup, recreating the dangling junction during teardown.
+    const installed = join(smokeHome!, 'profiles', 'desktop', 'node_modules', 'desktop-installed-smoke-plugin')
+    fs.symlinkSync(join(smokeHome!, 'desktop-installed-smoke-plugin'), installed, process.platform === 'win32' ? 'junction' : 'dir')
   })
   vi.spyOn(console, 'log').mockImplementation(() => {})
   await smokeDesktopRuntime(join(root, 'payload'), process.execPath, runtime, {}, resources)
@@ -116,7 +135,37 @@ it('uses the private readiness Cookie for every packaged runtime HTTP probe', as
   expect(requests.every(request => request.cookie === cookie)).toBe(true)
   expect(boundary.stop).toHaveBeenCalledOnce()
   expect(smokeHome).toBeDefined()
-  expect(existsSync(smokeHome!)).toBe(false)
+  expect(fs.existsSync(smokeHome!)).toBe(false)
+})
+
+it.runIf(process.platform === 'win32')('removes a pnpm-style junction when lstat reports ENOENT', () => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'dsh-smoke-plugin-link-'))
+  onTestFinished(() => { fs.rmSync(root, { recursive: true, force: true }) })
+  const installed = join(root, 'node_modules', 'desktop-installed-smoke-plugin')
+  const target = join(root, 'desktop-installed-smoke-plugin')
+  fs.mkdirSync(target)
+  fs.mkdirSync(dirname(installed))
+  fs.symlinkSync(target, installed, 'junction')
+  fs.rmSync(target, { recursive: true })
+
+  // pnpm leaves a junction whose target starts with Global\; Node's lstat reports ENOENT for it.
+  fsBoundary.lstatENOENT.add(installed)
+  try {
+    expect(() => fs.lstatSync(installed)).toThrow()
+    removeLeftoverSmokePlugin(installed)
+  } finally {
+    fsBoundary.lstatENOENT.delete(installed)
+  }
+  expect(fs.readdirSync(dirname(installed))).toEqual([])
+})
+
+it('leaves an ordinary file at the removed plugin path untouched', () => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'dsh-smoke-plugin-file-'))
+  onTestFinished(() => { fs.rmSync(root, { recursive: true, force: true }) })
+  const installed = join(root, 'desktop-installed-smoke-plugin')
+  fs.writeFileSync(installed, 'keep')
+  removeLeftoverSmokePlugin(installed)
+  expect(fs.readFileSync(installed, 'utf8')).toBe('keep')
 })
 
 describe('assertOfficeSkillsLoadable', () => {

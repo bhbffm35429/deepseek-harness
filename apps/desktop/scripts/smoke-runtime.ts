@@ -1,6 +1,6 @@
 /** Boot the materialized target runtime without access to a user's Harness profile. */
 
-import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -26,6 +26,31 @@ export function assertOfficeSkillsLoadable(results: ReadonlyArray<{ readonly nam
 }
 
 /**
+ * Remove a smoke-profile plugin directory entry left behind when pnpm uninstalls the local plugin.
+ * On Windows pnpm can leave a dangling directory junction whose target starts with `Global\\`,
+ * which makes Node's `lstatSync` report ENOENT. Remove that directory entry with non-recursive
+ * `rmdirSync`, independent of lstat.
+ * A regular file or non-empty directory is not deleted; other platforms only unlink a symbolic link.
+ * @param directory - Absolute path of the removed smoke plugin in the disposable smoke profile.
+ * @returns Nothing; ENOENT means the entry is already absent.
+ */
+export function removeLeftoverSmokePlugin(directory: string): void {
+  if (process.platform === 'win32') {
+    try {
+      rmdirSync(directory)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    return
+  }
+  try {
+    if (lstatSync(directory).isSymbolicLink()) unlinkSync(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
+
+/**
  * Check CLI package operations, Host startup, its frontend, external plugins, packaged Office skill loading,
  * and real Office rendering, conversion, and recalculation.
  * @param root - Materialized dsh resources.
@@ -40,6 +65,7 @@ export async function smokeDesktopRuntime(
 ): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), 'dsh-desktop-smoke-'))
   const profile = join(home, 'profiles', 'desktop')
+  const installedName = 'desktop-installed-smoke-plugin'
   const hostEnvironment = {
     ...Object.fromEntries(Object.entries(environment).filter(([name]) => !/^(?:npm|pnpm|corepack)_/iu.test(name))),
     DSH_HOME: home, HOME: home, USERPROFILE: home,
@@ -59,7 +85,6 @@ export async function smokeDesktopRuntime(
     const pluginName = 'desktop-runtime-smoke-plugin'
     const plugin = join(home, pluginName)
     mkdirSync(plugin, { recursive: true })
-    const installedName = 'desktop-installed-smoke-plugin'
     const installedPlugin = join(home, installedName)
     mkdirSync(installedPlugin)
     writeFileSync(join(installedPlugin, 'package.json'), JSON.stringify({
@@ -84,15 +109,7 @@ export function apply(ctx) {
     }
     await runCli(['remove', installedName])
     if (existsSync(installedEntry)) throw new Error('desktop runtime: CLI did not remove the local plugin')
-    try {
-      // pnpm can leave a dangling directory junction on Windows after the target is removed.
-      // Remove that reparse point before recursive cleanup; rm() can stall while resolving it.
-      if (lstatSync(join(profile, 'node_modules', installedName)).isSymbolicLink()) {
-        unlinkSync(join(profile, 'node_modules', installedName))
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
+    removeLeftoverSmokePlugin(join(profile, 'node_modules', installedName))
     console.log('desktop runtime: CLI offline plugin installation and removal passed')
     const primary = join(resourcesRuntime, 'primary-runtime')
     const dependencies = workspaceDependencyPaths(primary, await readPrimaryRuntime(primary))
@@ -242,7 +259,13 @@ export function apply(ctx) {
   } finally {
     clearTimeout(timer)
     try { await host.stop() } finally {
-      await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+      try {
+        // The /desktop-smoke-install request above installs the local plugin again through the Host;
+        // its package manager can recreate the same dangling junction after the CLI removal check.
+        removeLeftoverSmokePlugin(join(profile, 'node_modules', installedName))
+      } finally {
+        await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+      }
     }
   }
 }
