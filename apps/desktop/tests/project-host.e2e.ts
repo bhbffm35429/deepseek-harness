@@ -27,7 +27,7 @@ const PROJECT_BUNDLES = [
 
 const PROJECT_PROBE = [
   "export const name = 'm2-project-probe'",
-  "export const inject = ['webServer', 'workspaceRegistry', 'sessionController', 'sessions', 'agents', 'attachments']",
+  "export const inject = ['webServer', 'workspaceRegistry', 'sessionController', 'sessions', 'agents', 'attachments', 'skills']",
   'export async function apply(ctx) {',
   '  ctx.effect(() => ctx.webServer.register({ kind: \'exact\', path: \'/__m2_probe\', async handler(_request, response) {',
   '    try {',
@@ -53,9 +53,17 @@ const PROJECT_PROBE = [
   '      }))',
   '      const created = await ctx.sessionController.create({})',
   '      const agent = ctx.agents.get(created.sessionId)',
+  '      if (agent === undefined) throw new Error(\'sessionController.create did not create an Agent\')',
   '      const session = agent?.session ?? ctx.sessions.get(created.sessionId)',
   '      result.sessionId = String(created.sessionId)',
   '      result.sessionCwd = session?.header.cwd ?? null',
+  '      const lookup = { cwd: process.cwd(), scope: agent }',
+  '      const snapshot = await ctx.skills.snapshot(lookup)',
+  '      result.skills = snapshot.skills.map(skill => ({ name: skill.name, source: skill.source }))',
+  '      result.skillContents = {}',
+  '      for (const name of [\'project-only-skill\', \'project-wins\']) {',
+  '        result.skillContents[name] = (await ctx.skills.get(name, lookup))?.content ?? null',
+  '      }',
   '      session.append(\'turn/start\', { turn: 1 })',
   '      session.append(\'turn/end\', { turn: 1, reason: { kind: \'completed\' } })',
   '      result.sessionSeq = session.seq',
@@ -94,11 +102,25 @@ interface ProbeResult {
   readonly sessionId: string
   readonly sessionCwd: string | null
   readonly attachment: { readonly id: string; readonly bytes: number; readonly path: string }
+  readonly skills: readonly { readonly name: string; readonly source: string }[]
+  readonly skillContents: Readonly<Record<string, string | null>>
 }
 
-async function prepareProject(root: string): Promise<ProjectHostContext> {
-  const projectRoot = join(root, 'user-project')
-  mkdirSync(projectRoot)
+function writeProjectSkill(directory: string, name: string, body: string): void {
+  mkdirSync(join(directory, name), { recursive: true })
+  writeFileSync(join(directory, name, 'SKILL.md'), [
+    '---',
+    `name: ${name}`,
+    `description: ${name} test fixture`,
+    '---',
+    '',
+    body,
+    '',
+  ].join('\n'))
+}
+
+async function prepareProject(root: string, projectRoot = join(root, 'user-project')): Promise<ProjectHostContext> {
+  mkdirSync(projectRoot, { recursive: true })
   const initialized = await initializeProject(projectRoot, { name: 'M2 Integration Project' })
   expect(initialized.kind).toBe('created')
   if (initialized.kind !== 'created') throw new Error('project fixture was not created')
@@ -222,6 +244,36 @@ describe.skipIf(!existsSync(builtHost))('built project Desktop Host', () => {
       expect(isPathWithin(context.layout.attachmentsDir, probe.attachment.path)).toBe(true)
       expect(existsSync(probe.attachment.path)).toBe(true)
       assertGlobalHomeHasNoDataRoots(home)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('discovers project skills beneath a parent Git repository and prefers project content on name conflicts', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dshs-project-skills-'))
+    try {
+      const { home, project: runtimeDir } = await prepareDesktopHome(root)
+      const outerRoot = join(root, 'outer-repo')
+      const projectRoot = join(outerRoot, 'nested', 'project')
+      mkdirSync(join(outerRoot, '.git'), { recursive: true })
+      writeProjectSkill(join(outerRoot, '.dsh', 'skills'), 'parent-only-skill', 'PARENT_ONLY_BODY')
+      writeProjectSkill(join(outerRoot, '.dsh', 'skills'), 'project-wins', 'PARENT_BODY')
+      const context = await prepareProject(root, projectRoot)
+      writeProjectSkill(context.layout.skillsDir, 'project-only-skill', 'PROJECT_ONLY_BODY')
+      writeProjectSkill(context.layout.skillsDir, 'project-wins', 'PROJECT_WINS_BODY')
+
+      const { host, failures, probe } = await startHost(context, runtimeDir, home)
+      try {
+        expect(probe.skills).toContainEqual(expect.objectContaining({ name: 'project-only-skill' }))
+        expect(probe.skills).toContainEqual(expect.objectContaining({ name: 'parent-only-skill' }))
+        expect(probe.skillContents).toEqual({
+          'project-only-skill': 'PROJECT_ONLY_BODY',
+          'project-wins': 'PROJECT_WINS_BODY',
+        })
+      } finally {
+        await host.stop(true)
+      }
+      expect(failures).toEqual([])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

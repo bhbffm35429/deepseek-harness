@@ -21,6 +21,7 @@ import { installOperationDiagnostics } from './operation-diagnostics.ts'
 import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication.ts'
 import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
 import { ensureProjectWorkspace, projectOverlayPath, projectWorkspaceTitle, readProjectHostScope } from './project-host.ts'
+import { installProjectSkillDiscovery } from './project-skills.ts'
 
 async function main(): Promise<void> {
   const runId = randomUUID() as PluginOperationRunId
@@ -166,6 +167,7 @@ async function main(): Promise<void> {
       )
     }
     await ensureProjectWorkspace(registry, project.root, projectWorkspaceTitle(project))
+    installProjectSkillDiscovery(ctx, project.home)
   }
   ctx.effect(() => () => {
     authentication.signal.removeEventListener('abort', onAuthenticationEnd)

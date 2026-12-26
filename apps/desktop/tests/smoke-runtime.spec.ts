@@ -1,6 +1,6 @@
 /** Packaged runtime HTTP authentication and Office skill probe results. */
 
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -98,7 +98,10 @@ it('uses the private readiness Cookie for every packaged runtime HTTP probe', as
         if (!args.includes('remove') || !isAbsolute(home) || dirname(home) !== resolve(tmpdir())
           || !basename(home).startsWith('dsh-desktop-smoke-')) throw new Error('unexpected package-manager fixture operation')
         expect(readFileSync(join(installed, 'index.js'), 'utf8')).toContain('installed plugin ready')
+        // pnpm on Windows can leave the installed directory as a junction to the removed source.
         rmSync(installed, { recursive: true })
+        rmSync(join(home, 'desktop-installed-smoke-plugin'), { recursive: true })
+        symlinkSync(join(home, 'desktop-installed-smoke-plugin'), installed, process.platform === 'win32' ? 'junction' : 'dir')
       }
     }
     return { stdout: '', stderr: '' }

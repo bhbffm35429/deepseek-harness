@@ -57,6 +57,9 @@
     },
     {
       "path": "../../packages/util/brand"
+    },
+    {
+      "path": "../../packages/skill/skill-filesystem"
     }
   ]
 }
