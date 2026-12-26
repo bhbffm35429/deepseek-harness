@@ -59,6 +59,7 @@ export class DesktopUpdateCoordinator {
    * @param channel - Initial runtime channel; omitted test/local callers retain nightly.
    * @param discard - Clears settled library targets and platform resources before another channel is used.
    * @param feedState - Samples current settings config generation, unlock status, and bundled dsh version for feed headers.
+   * @param selfUpdate - Whether this build offers the upstream self-update client; false leaves state idle and never calls the updater.
    */
   constructor(
     private readonly publish: (state: DesktopUpdateState) => DesktopUpdateState,
@@ -74,6 +75,7 @@ export class DesktopUpdateCoordinator {
       readonly unlocked: boolean
       readonly bundledDshVersion?: string
     },
+    private readonly selfUpdate = true,
   ) {
     if (updater === autoUpdater) {
       // electron-updater omits this internal transport property from its public declarations.
@@ -106,6 +108,9 @@ export class DesktopUpdateCoordinator {
   /** Latest observable state; complete download identity remains main-process-owned. */
   get state(): DesktopUpdateState { return this.current }
 
+  /** Whether this build can check, download, and install upstream releases. */
+  get selfUpdateEnabled(): boolean { return this.selfUpdate }
+
   /** Reason ordinary updates are suspended, independently of the last operation result. */
   get configurationFailure(): 'startup' | 'cleanup' | undefined { return this.configurationError }
 
@@ -121,6 +126,7 @@ export class DesktopUpdateCoordinator {
    * @param reason - Startup validation or retirement of a previous target.
    */
   suspendConfiguration(detail: string, reason: 'startup' | 'cleanup' = 'startup'): void {
+    if (!this.selfUpdate) return
     this.configurationError = reason
     this.setState({ phase: 'error', failedOperation: 'configuration', message: detail })
   }
@@ -139,6 +145,7 @@ export class DesktopUpdateCoordinator {
     persist: () => Promise<void>,
   ): Promise<'applied' | 'unchanged'> {
     this.assertLive()
+    if (!this.selfUpdate) return Promise.resolve('unchanged')
     if (this.installOperation !== undefined || this.current.phase === 'installing' || this.release.kind === 'handed-off') {
       return Promise.reject(new Error('desktop update: installation is in progress'))
     }
@@ -176,6 +183,7 @@ export class DesktopUpdateCoordinator {
    */
   async check(manual = false): Promise<DesktopUpdateState> {
     this.assertLive()
+    if (!this.selfUpdate) return this.current
     if (this.configurationError !== undefined || this.switching > 0
       || this.downloadOperation !== undefined || this.installOperation !== undefined || this.downloaded) return this.current
     if (!manual && this.current.phase === 'error' && this.current.failedOperation === 'download') return this.current
@@ -193,6 +201,7 @@ export class DesktopUpdateCoordinator {
    */
   async download(version: string, revision = this.generation): Promise<DesktopUpdateState> {
     this.assertLive()
+    if (!this.selfUpdate) return this.current
     if (revision !== this.generation || this.configurationError !== undefined || this.switching > 0) return this.current
     if (this.downloaded || this.installOperation !== undefined) return this.current
     const generation = this.generation
@@ -228,6 +237,7 @@ export class DesktopUpdateCoordinator {
    */
   async install(version: string, revision = this.generation): Promise<DesktopUpdateState> {
     this.assertLive()
+    if (!this.selfUpdate) return this.current
     if (revision !== this.generation) return this.current
     if (this.configurationError !== undefined || this.switching > 0) throw new Error('desktop update: channel selection is not ready')
     if (!this.downloaded || this.downloadOperation !== undefined || version !== this.candidate) throw new Error('desktop update: confirmed target is not ready')
@@ -291,6 +301,7 @@ export class DesktopUpdateCoordinator {
     const generation = this.generation
     try {
       this.assertLive()
+      if (!this.selfUpdate) return this.current
       if (!this.enabled()) throw new Error('desktop update: this application has no packaged update source')
       const result = await this.updater.checkForUpdates()
       if (generation !== this.generation || this.disposed) return this.current

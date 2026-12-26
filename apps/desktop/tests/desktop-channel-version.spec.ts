@@ -23,7 +23,7 @@ it.each(['nightly', 'stable', 'develop'] as const)('resolves every CI version mo
   }
 })
 
-it.each([['stable', 'arm64'], ['stable', 'x64'], ['develop', 'arm64'], ['develop', 'x64'], ['nightly', 'arm64'], ['nightly', 'x64']] as const)('embeds %s in a prerelease macOS %s package and provider', (channel, arch) => {
+it.each([['stable', 'arm64'], ['stable', 'x64'], ['develop', 'arm64'], ['develop', 'x64'], ['nightly', 'arm64'], ['nightly', 'x64']] as const)('never embeds a %s channel or provider in a prerelease macOS %s package', (channel, arch) => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
   const version = `${desktopBuildVersionPrefix(manifest.version)}20261103.1`
   const config = createElectronBuilderConfig({
@@ -36,11 +36,13 @@ it.each([['stable', 'arm64'], ['stable', 'x64'], ['develop', 'arm64'], ['develop
     DSH_DESKTOP_MACOS_TEAM_ID: 'TEAMID1234',
     APPLE_KEYCHAIN_PROFILE: 'channel-test',
   }, 'darwin', arch)
-  expect(config.extraMetadata).toMatchObject({ version, dshDesktopUpdateChannel: channel })
-  expect(config.publish).toEqual([{ provider: 'generic', url: `https://download.deepseek.com/dsh-desk/feeds/mac-${arch}/`, channel }])
+  expect(config.extraMetadata).toMatchObject({ version })
+  expect(config.extraMetadata).not.toHaveProperty('dshDesktopUpdateChannel')
+  expect(config.extraMetadata).not.toHaveProperty('dshMandatoryUpdatePolicy')
+  expect(config.publish).toBeNull()
 })
 
-it.each(['stable', 'develop', 'nightly'] as const)('accepts a %s prerelease in an unsigned Windows x64 configuration', (channel) => {
+it.each(['stable', 'develop', 'nightly'] as const)('accepts a %s prerelease in an unsigned Windows x64 configuration without an update feed', (channel) => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
   const version = `${desktopBuildVersionPrefix(manifest.version)}20261103.1`
   const config = createElectronBuilderConfig({
@@ -52,6 +54,7 @@ it.each(['stable', 'develop', 'nightly'] as const)('accepts a %s prerelease in a
     DSH_DESKTOP_UNSIGNED: '1',
   }, 'win32', 'x64')
   expect(config.extraMetadata).toMatchObject({ version })
+  expect(config.extraMetadata).not.toHaveProperty('dshDesktopUpdateChannel')
   expect(config.publish).toBeNull()
 })
 

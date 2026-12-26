@@ -1,14 +1,15 @@
 {
   "name": "@deepseek-ai/dsh-desktop",
-  "description": "Electron desktop shell for a bundled dsh runtime and external plugins",
+  "description": "DSHs Desktop: an independent Electron project-workspace shell built on the open-source DeepSeek Harness runtime",
   "version": "0.4.0-alpha.1",
   "private": true,
   "license": "MIT",
+  "productName": "DSHs Desktop",
   "author": {
-    "name": "Hangzhou DeepSeek Artificial Intelligence Co., Ltd."
+    "name": "DSHs Desktop contributors"
   },
   "type": "module",
-  "desktopName": "deepseek-harness.desktop",
+  "desktopName": "dshs.desktop",
   "main": "lib/main.js",
   "scripts": {
     "test:installer": "node scripts/test-windows-installer.mjs",
@@ -20,6 +21,7 @@
     "test:updates:channels": "pnpm run build && node scripts/test-update-channels.mjs",
     "test:updates:local": "pnpm run build && node scripts/test-local-updater.mjs",
     "prepare:runtime": "tsx scripts/prepare-runtime.ts",
+    "render:app-icons": "tsx scripts/render-app-icons.ts",
     "render:tray-icon": "tsx scripts/render-tray-icon.ts",
     "prepare:primary-runtime": "tsx scripts/prepare-primary-runtime.ts",
     "sign:primary-runtime": "tsx scripts/sign-primary-runtime.ts",

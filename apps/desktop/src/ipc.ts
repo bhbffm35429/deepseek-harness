@@ -115,7 +115,8 @@ export interface DshDesktopProductApi {
    */
   readonly textures: SharedTextureClientExport
   readonly updates: {
-    readonly channels: DesktopChannelBridge
+    /** Omitted by DSHs Desktop builds, which ship no self-update source or channel selector. */
+    readonly channels?: DesktopChannelBridge
     status(): Promise<DesktopUpdatePresentation>
     open(): Promise<void>
     subscribe(listener: (state: DesktopUpdatePresentation) => void): () => void

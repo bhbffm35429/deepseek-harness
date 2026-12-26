@@ -6,6 +6,8 @@ description: "Desktop 在原生应用中运行 Harness 工作区。本参考文�
 
 [English](README.md) | 中文
 
+> **DSHs Desktop 分支：** 本检出发布 DSHs Desktop 应用（`com.dshs.desktop`），是基于 MIT 许可的 DeepSeek Harness 运行时的非官方分支。壳层产品名为 **DSHs Desktop**，使用 DSHs 自有的占位图标，并关闭自更新：不读取上游更新源、不检查版本、不安装官方发行版。上游归属和许可保持不变；见仓库 [LICENSE](../../LICENSE) 与 [第三方声明](../../THIRD_PARTY_NOTICES.md)。
+
 ## 概述
 
 Desktop 在原生应用中运行 Harness 工作区。本参考文档说明应用行为、开发与集成；打包、Windows 签名和发布指南分别维护构建与发布操作。

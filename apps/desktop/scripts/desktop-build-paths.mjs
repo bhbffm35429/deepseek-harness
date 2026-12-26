@@ -1,6 +1,11 @@
 /** Resolve target-owned Desktop outputs and shared package caches. */
 
 import { isAbsolute, join, resolve } from 'node:path'
+import {
+  DESKTOP_LINUX_EXECUTABLE_NAME,
+  DESKTOP_PRODUCT_NAME,
+  DESKTOP_WINDOWS_EXECUTABLE_NAME,
+} from './desktop-product.mjs'
 
 const APP_ROOT = resolve(import.meta.dirname, '..')
 const BUILD_ROOT = join(APP_ROOT, '.desktop-build')
@@ -109,10 +114,13 @@ export function unpackedDesktopPaths(artifacts, target) {
   const directory = join(artifacts, directories[target])
   if (!target.startsWith('mac-')) {
     const windows = target.startsWith('win-')
-    return { executable: join(directory, windows ? 'DeepSeek Harness.exe' : 'deepseek-harness'), resources: join(directory, 'resources') }
+    return {
+      executable: join(directory, windows ? `${DESKTOP_WINDOWS_EXECUTABLE_NAME}.exe` : DESKTOP_LINUX_EXECUTABLE_NAME),
+      resources: join(directory, 'resources'),
+    }
   }
-  const root = join(directory, 'DeepSeek Harness.app', 'Contents')
-  return { executable: join(root, 'MacOS', 'DeepSeek Harness'), resources: join(root, 'Resources') }
+  const root = join(directory, `${DESKTOP_PRODUCT_NAME}.app`, 'Contents')
+  return { executable: join(root, 'MacOS', DESKTOP_PRODUCT_NAME), resources: join(root, 'Resources') }
 }
 
 /**

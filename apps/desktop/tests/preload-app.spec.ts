@@ -314,32 +314,12 @@ it.each(['dsh-app://app/?next', 'dsh-app://app/#part', 'https://example.com/'])(
 })
 
 
-it('exposes channel choices and scoped subscriptions without exposing updater objects', async () => {
+it('omits the update-channel bridge from DSHs, which has no self-update source', async () => {
   vi.stubGlobal('location', new URL('dsh-app://app/index.html'))
   await import('../src/preload-app.ts')
   const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
-  await api.updates.channels.get()
-  await api.updates.channels.set('stable')
-  expect(electron.ipcRenderer.invoke.mock.calls).toEqual([[DESKTOP_IPC.updatesChannelGet], [DESKTOP_IPC.updatesChannelSet, 'stable']])
-  const listener = vi.fn()
-  const dispose = api.updates.channels.subscribe(listener)
-  const handler = electron.ipcRenderer.on.mock.calls.find(([channel]) => channel === DESKTOP_IPC.updatesChannelChanged)?.[1] as
-    (event: unknown, state: unknown) => void
-  const state = { channel: 'stable', unlocked: false, changing: false }
-  handler({}, state)
-  expect(listener).toHaveBeenCalledWith(state)
-  dispose()
-  expect(electron.ipcRenderer.off).toHaveBeenCalledWith(DESKTOP_IPC.updatesChannelChanged, handler)
-})
-
-
-it('exposes nightly confirmation separately from public channel selection', async () => {
-  vi.stubGlobal('location', new URL('dsh-app://app/'))
-  await import('../src/preload-app.ts')
-  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
-  await api.updates.channels.set('develop')
-  await api.updates.channels.unlockNightly()
-  expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
-    [DESKTOP_IPC.updatesChannelSet, 'develop'], [DESKTOP_IPC.updatesChannelUnlock],
-  ])
+  expect(api.updates).not.toHaveProperty('channels')
+  expect(api.updates).not.toHaveProperty('install')
+  expect(electron.ipcRenderer.invoke).not.toHaveBeenCalled()
+  expect(electron.ipcRenderer.on.mock.calls.some(([channel]) => channel === DESKTOP_IPC.updatesChannelChanged)).toBe(false)
 })

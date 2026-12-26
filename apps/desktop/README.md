@@ -6,6 +6,8 @@ description: "Desktop runs the Harness workspace in a native application. This r
 
 English | [中文](README.zh.md)
 
+> **DSHs Desktop fork:** This checkout ships the DSHs Desktop application (`com.dshs.desktop`), an unofficial fork built on the MIT-licensed DeepSeek Harness runtime. It uses the shell name **DSHs Desktop**, a DSHs-owned placeholder icon, and no self-update: it never reads the upstream update feed, checks for versions, or installs official releases. Upstream attribution and licensing are unchanged; see the repository [LICENSE](../../LICENSE) and [third-party notices](../../THIRD_PARTY_NOTICES.md).
+
 ## Summary
 
 Desktop runs the Harness workspace in a native application. This reference covers application behavior, development and integration; the packaging, Windows signing and publication guides own build and release operations.
