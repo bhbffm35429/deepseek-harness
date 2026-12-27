@@ -14,10 +14,9 @@ import type { DesktopUpdateConfigVersion } from './update-settings.ts'
 import { selectUpdateChannel } from './updates/electron-updater/channel.ts'
 import { discardDesktopUpdate } from './updates/electron-updater/discard.ts'
 
-const { autoUpdater } = electronUpdater
-
 /** Owns one updater target until its download and installation settle. */
 export class DesktopUpdateCoordinator {
+  private readonly updater: AppUpdater | undefined
   private current: DesktopUpdateState = { phase: 'idle' }
   private release: { kind: 'none' } | { kind: 'checked' | 'downloaded' | 'handed-off'; version: string } = { kind: 'none' }
   private disposed = false
@@ -64,7 +63,7 @@ export class DesktopUpdateCoordinator {
   constructor(
     private readonly publish: (state: DesktopUpdateState) => DesktopUpdateState,
     private readonly beforeRestart: () => Promise<boolean>,
-    private readonly updater: AppUpdater = autoUpdater,
+    updater?: AppUpdater,
     private readonly enabled: () => boolean = () => app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml')),
     private readonly currentVersion: () => string = () => app.getVersion(),
     private readonly downloadResult?: (success: boolean, reason?: string) => void,
@@ -77,15 +76,22 @@ export class DesktopUpdateCoordinator {
     },
     private readonly selfUpdate = true,
   ) {
-    if (updater === autoUpdater) {
+    if (!selfUpdate) {
+      this.updater = undefined
+      return
+    }
+    const autoUpdater = electronUpdater.autoUpdater
+    const activeUpdater = updater ?? autoUpdater
+    this.updater = activeUpdater
+    if (activeUpdater === autoUpdater) {
       // electron-updater omits this internal transport property from its public declarations.
       // Real-Electron qualification exercises the pinned dependency integration.
-      const transportOwner = updater as AppUpdater & { httpExecutor: DesktopUpdateHttpExecutor }
+      const transportOwner = activeUpdater as AppUpdater & { httpExecutor: DesktopUpdateHttpExecutor }
       transportOwner.httpExecutor = new DesktopUpdateHttpExecutor(
         Number(process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS ?? 60_000),
-        (authInfo, callback) => { updater.emit('login', authInfo, callback) },
+        (authInfo, callback) => { activeUpdater.emit('login', authInfo, callback) },
       )
-      installDesktopUpdateProvider(updater, () => {
+      installDesktopUpdateProvider(activeUpdater, () => {
         const state = this.feedState?.()
         const clientVersion = this.currentVersion()
         return {
@@ -97,12 +103,12 @@ export class DesktopUpdateCoordinator {
         }
       })
     }
-    this.updater.autoDownload = false
-    this.updater.autoInstallOnAppQuit = false
-    selectUpdateChannel(this.updater, channel)
-    this.updater.on('download-progress', this.onProgress)
-    this.updater.on('update-downloaded', this.onDownloaded)
-    this.updater.on('error', this.onError)
+    activeUpdater.autoDownload = false
+    activeUpdater.autoInstallOnAppQuit = false
+    selectUpdateChannel(activeUpdater, channel)
+    activeUpdater.on('download-progress', this.onProgress)
+    activeUpdater.on('update-downloaded', this.onDownloaded)
+    activeUpdater.on('error', this.onError)
   }
 
   /** Latest observable state; complete download identity remains main-process-owned. */
@@ -160,12 +166,12 @@ export class DesktopUpdateCoordinator {
       this.assertLive()
       this.release = { kind: 'none' }
       this.cancellation = undefined
-      try { await this.discard(this.updater) } catch (error) {
+      try { await this.discard(this.activeUpdater()) } catch (error) {
         this.suspendConfiguration('desktop update: could not retire the previous update', 'cleanup')
         throw error
       }
       this.channel = channel
-      selectUpdateChannel(this.updater, channel)
+      selectUpdateChannel(this.activeUpdater(), channel)
       this.configurationError = undefined
       this.setState({ phase: 'checking' })
       const result = await this.doCheck()
@@ -214,7 +220,7 @@ export class DesktopUpdateCoordinator {
       if (version !== this.candidate) throw new Error('desktop update: download confirmation is stale')
       this.setState({ phase: 'downloading', version, percent: 0 })
       try {
-        await this.updater.downloadUpdate(this.cancellation)
+        await this.activeUpdater().downloadUpdate(this.cancellation)
         if (generation !== this.generation || this.disposed) return this.current
         if (!this.downloaded) throw new Error('desktop update: platform preparation did not report readiness')
         this.downloadResult?.(true)
@@ -247,7 +253,7 @@ export class DesktopUpdateCoordinator {
         if (!await this.beforeRestart()) return this.setState({ phase: 'ready', version })
         this.assertLive()
         this.release = { kind: 'handed-off', version }
-        this.updater.quitAndInstall(true, true)
+        this.activeUpdater().quitAndInstall(true, true)
         return this.current
       } catch (error) {
         if (this.current.phase === 'error' && this.current.failedOperation === 'install') return this.current
@@ -260,16 +266,25 @@ export class DesktopUpdateCoordinator {
   /** Remove owned listeners and prevent pending library operations from publishing into closed UI. */
   dispose(): void {
     this.disposed = true
-    this.updater.off('download-progress', this.onProgress)
-    this.updater.off('update-downloaded', this.onDownloaded)
+    const updater = this.updater
+    if (updater === undefined) return
+    updater.off('download-progress', this.onProgress)
+    updater.off('update-downloaded', this.onDownloaded)
     // Pending updater promises can still emit EventEmitter errors during shutdown.
     void Promise.allSettled([this.checkOperation, this.downloadOperation, this.installOperation, this.switchTail])
-      .then(() => { this.updater.off('error', this.onError) })
+      .then(() => { updater.off('error', this.onError) })
   }
 
   private get candidate(): string | undefined { return this.release.kind === 'none' ? undefined : this.release.version }
 
   private get downloaded(): boolean { return this.release.kind === 'downloaded' || this.release.kind === 'handed-off' }
+
+  private activeUpdater(): AppUpdater {
+    if (this.updater === undefined) {
+      throw /* plain-error: Every caller guards on selfUpdate; a missing updater here violates the coordinator's internal invariant. */ new Error('desktop update: self-update is disabled')
+    }
+    return this.updater
+  }
 
   private assertLive(): void {
     if (this.disposed) throw new Error('desktop update: coordinator is disposed')
@@ -303,7 +318,7 @@ export class DesktopUpdateCoordinator {
       this.assertLive()
       if (!this.selfUpdate) return this.current
       if (!this.enabled()) throw new Error('desktop update: this application has no packaged update source')
-      const result = await this.updater.checkForUpdates()
+      const result = await this.activeUpdater().checkForUpdates()
       if (generation !== this.generation || this.disposed) return this.current
       if (result === null) throw new Error('desktop update: no check result was returned')
       this.cancellation = result.cancellationToken

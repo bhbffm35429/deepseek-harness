@@ -6,7 +6,7 @@ description: "Desktop runs the Harness workspace in a native application. This r
 
 English | [中文](README.zh.md)
 
-> **DSHs Desktop fork:** This checkout ships the DSHs Desktop application (`com.dshs.desktop`), an unofficial fork built on the MIT-licensed DeepSeek Harness runtime. It uses the shell name **DSHs Desktop**, a DSHs-owned placeholder icon, and no self-update: it never reads the upstream update feed, checks for versions, or installs official releases. Upstream attribution and licensing are unchanged; see the repository [LICENSE](../../LICENSE) and [third-party notices](../../THIRD_PARTY_NOTICES.md).
+> **DSHs Desktop fork:** This checkout ships the DSHs Desktop application (`com.dshs.desktop`), an unofficial fork built on the MIT-licensed DeepSeek Harness runtime. It uses the shell name **DSHs Desktop**, a DSHs-owned placeholder icon, and no self-update: it never reads the upstream update feed, checks for versions, or installs official releases. Upstream attribution and licensing are unchanged; see the repository [LICENSE](../../LICENSE) and [third-party notices](../../THIRD_PARTY_NOTICES.md). The DSHs product version is the weekly `dshsVersion` field in `apps/desktop/package.json` (`YYwWW<revision>`); the bundled `@deepseek-ai/dsh` runtime keeps its own exact release version.
 
 ## Summary
 
@@ -129,7 +129,7 @@ The shared Desktop/SDK runtime builder omits directories named `tests` beneath N
 
 | Decision | Why | Direct consequence |
 |---|---|---|
-| Release identity | The shell API, Web client, backend, and plugin graph are qualified as one combination; independent versions would create untested combinations and ambiguous update availability. | Electron and `@deepseek-ai/dsh` always have the same exact version. A dsh upgrade is a Desktop release, even when the shell code is unchanged. |
+| Release identity | The Desktop shell API, Web client, backend, and plugin graph are qualified as one combination. | The DSHs desktop product version is the weekly `dshsVersion`; the embedded `@deepseek-ai/dsh` runtime keeps its own exact release version and ships with the matching Desktop build. |
 | Runtime | The application must run without a system Node.js or pnpm installation. | dsh runs under Electron with `ELECTRON_RUN_AS_NODE=1` and `--expose-internals` and every package operation uses the bundled pnpm. Package-manager configuration and the Host environment follow the user's settings. Package scripts use a `node` shell launcher that forwards to Electron. |
 | Package sources | Core installation at startup adds work even when offline. | `app.asar/dsh` carries a complete production dependency tree; the profile installs only external plugins. |
 | State ownership | Sharing executable dependency graphs would let CLI and Desktop change each other's dsh, Cordis, plugin, or native-module versions, while two desktop processes could race on the same profile. | Electron acquires its process-lifetime single-instance lock, scoped to its `userData` directory, before any profile access and owns `$DSH_HOME/profiles/desktop` plus its package-manager state. Applications with different `userData`, such as the installed application and `dev:desktop`, can run together on one profile; profile preparation and recovery still take the profile lock. CLI and Desktop share supported product data under `$DSH_HOME`, but never executable packages, plugin activation, lockfiles, or `node_modules`. |

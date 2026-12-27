@@ -44,6 +44,8 @@ description: "在本地或 Windows、macOS 或 Linux 的 GitHub Actions 工作�
 
 ## 发布版本
 
+**DSHs Desktop 分支：** 桌面产品版本取 `apps/desktop/package.json` 的周式 `dshsVersion` 字段（`YYwWW<revision>`，例如 `26w52a`）。默认本地未签名打包命令把它用于产物名、`app.asar` 版本、`app.getVersion()` 和安装器文件版本。下文的 dsh 基础版本仍是内置运行时的发行版本；下文的 semver 构建版本形式描述上游/CI 构建覆盖，与周式桌面产品版本分开。
+
 每次 Desktop 打包前，第一步都要与当前用户确认完整版本号。检查所选部署环境、dsh 基础版本、保留的发布记录和已发布对象，再提出准确版本供用户确认。用户确认前不得启动打包；仅选择部署环境不代表用户已认可版本号。
 
 记录当前 dsh 版本作为基础版本。production Desktop 使用完全相同的版本，包括其中的 `alpha`、`beta` 或 `rc` 标识。test 发布保留完整的预发布基础版本并追加 `.YYYYMMDD.index`；稳定基础版本则追加 `-test.YYYYMMDD.index`。

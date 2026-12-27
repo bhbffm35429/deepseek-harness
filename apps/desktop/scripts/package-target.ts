@@ -22,6 +22,7 @@ import { notarizeMacOS } from './notarize-macos.mjs'
 import { resolveMacOSNotarizationEnvironment } from './desktop-release-environment.mjs'
 import { DESKTOP_BUILD_VERSION_ENV, resolveDesktopBuildVersion, validateDesktopBuildVersion } from './desktop-build-version.mjs'
 import { suggestDesktopBuildVersion } from './desktop-build-version-discovery.ts'
+import { readDesktopWeeklyVersion } from './desktop-weekly-version.mjs'
 import { desktopBuildCommitEnvironment, readDesktopBuildCommit, resolveDesktopBuildCommit } from './desktop-build-commit.mjs'
 import { requireDesktopToolchain } from './desktop-toolchain-preflight.ts'
 import { nativeBuildEnvironment } from './native-package-builds.mjs'
@@ -328,17 +329,19 @@ function runPnpm(
 /**
  * Resolve the version one run publishes from what its command line asked for.
  * @param invocation - Validated packaging request.
- * @param productVersion - Version the manifests declare.
+ * @param productVersion - Upstream dsh version the manifests declare.
+ * @param desktopVersion - DSHs weekly product version.
  * @param environment - Release settings, which name the bucket automatic numbering reads.
- * @returns The product version, the requested version, or the next free index for today.
+ * @returns The weekly product version, the requested version, or the next free index for today.
  */
 async function resolveRequestedBuildVersion(
   invocation: DesktopPackageInvocation,
   productVersion: string,
+  desktopVersion: string,
   environment: NodeJS.ProcessEnv,
 ): Promise<string> {
   const requested = invocation.requestedBuildVersion
-  if (requested === undefined) return productVersion
+  if (requested === undefined) return desktopVersion
   if (requested !== AUTOMATIC_BUILD_VERSION) return validateDesktopBuildVersion(requested, productVersion)
   if (invocation.target.name === 'linux-x64') throw new Error('desktop package: Linux local builds require an explicit build version for version overrides')
   const paths = desktopTargetBuildPaths(invocation.target.name, environment)
@@ -363,9 +366,10 @@ async function main(): Promise<void> {
       unsigned: invocation.unsigned, prepareOnly: invocation.prepareOnly,
     })
   const productVersion = packageVersion(join(APP_ROOT, 'package.json'), 'desktop package')
+  const desktopVersion = readDesktopWeeklyVersion(join(APP_ROOT, 'package.json'))
   // Release settings come from the selected configuration files, so the version this run publishes is an
   // argument; the environment variable below only carries it to the child processes that build.
-  const buildVersion = await resolveRequestedBuildVersion(invocation, productVersion, environment)
+  const buildVersion = await resolveRequestedBuildVersion(invocation, productVersion, desktopVersion, environment)
   environment[DESKTOP_BUILD_VERSION_ENV] = buildVersion
   const toolchainEnv = { ...environment, DSH_DESKTOP_TARGET_ARCH: target.arch }
   if (invocation.check) {

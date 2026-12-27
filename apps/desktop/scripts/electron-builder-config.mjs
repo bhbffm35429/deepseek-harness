@@ -29,6 +29,7 @@ import {
 } from './windows-sign.mjs'
 import { resolveDesktopBuildCommit } from './desktop-build-commit.mjs'
 import { resolveDesktopBuildVersion } from './desktop-build-version.mjs'
+import { desktopWeeklyWindowsVersion, isDesktopWeeklyVersion, readDesktopWeeklyVersion } from './desktop-weekly-version.mjs'
 import { desktopArtifactOutput, desktopTargetBuildPaths, desktopTargetPlatform, resolveDesktopBuildTarget } from './desktop-build-paths.mjs'
 import { installWindowsDirectoryInstaller } from './windows-directory-installer.mjs'
 import { preserveWindowsRuntimeSignature, signWindowsCode } from './windows-runtime-signature.mjs'
@@ -104,8 +105,12 @@ export function createElectronBuilderConfig(
   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
-  const productVersion = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')).version
-  const buildVersion = resolveDesktopBuildVersion(env, productVersion)
+  const manifestPath = fileURLToPath(new URL('../package.json', import.meta.url))
+  const productVersion = JSON.parse(readFileSync(manifestPath, 'utf8')).version
+  const desktopVersion = readDesktopWeeklyVersion(manifestPath)
+  const buildVersion = resolveDesktopBuildVersion(env, productVersion, desktopVersion)
+  const weeklyWindowsVersion = packagesWindows && isDesktopWeeklyVersion(buildVersion)
+    ? desktopWeeklyWindowsVersion(buildVersion) : undefined
   const packaged = resolveDesktopBuildCommit(env)
   return {
     appId,
@@ -114,9 +119,14 @@ export function createElectronBuilderConfig(
       productName: DESKTOP_PRODUCT_NAME,
       dshDesktopAppId: appId,
       ...buildVersion === productVersion ? {} : { version: buildVersion },
+      ...weeklyWindowsVersion === undefined ? {} : {
+        shortVersion: weeklyWindowsVersion.version,
+        shortVersionWindows: weeklyWindowsVersion.version,
+      },
       ...packaged === undefined ? {} : { dshBuildCommit: packaged.commit, dshBuildDirty: packaged.dirty },
     },
     productName: DESKTOP_PRODUCT_NAME,
+    ...weeklyWindowsVersion === undefined ? {} : { buildVersion, buildNumber: weeklyWindowsVersion.buildNumber },
     // The default copyright uses author.name; this line names the product instead.
     copyright: `Copyright © ${new Date().getFullYear()} ${DESKTOP_PRODUCT_NAME} contributors`,
     // Unsigned builds carry their own suffix so a shared file can never pass for a release artifact.

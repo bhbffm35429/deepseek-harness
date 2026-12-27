@@ -6,8 +6,8 @@
   en: 0d36989eb614345d
   zh: a0a1a18c07621393
 /deepseek-harness-desktop:
-  en: 69a6e0c6712e463b
-  zh: 84e1d0b09c803704
+  en: 0511ba00faf10d64
+  zh: 25c07aec853ddced
 /deepseek-harness-desktop/summary:
   en: 7bc8bf30de693222
   zh: e85993d8852b6cab
@@ -27,8 +27,8 @@
   en: c4352414bfb711ae
   zh: 7ecdc0cf2a308505
 /deepseek-harness-desktop/key-technical-decisions/bundled-workspace-dependencies:
-  en: 8d3bd80438842e9b
-  zh: f3449ac8742aec5a
+  en: 47085170ed66e8b1
+  zh: 2422ce8f212ff65a
 /deepseek-harness-desktop/bundled-command-runtime:
   en: 372297005b57a08b
   zh: 074a635ac17e4362

@@ -13,9 +13,10 @@ export function validateDesktopBuildVersion(buildVersion: string, productVersion
  * Resolve the version a build publishes.
  * @param env - Packaging or upload environment.
  * @param productVersion - Version the manifests declare.
- * @returns The build version when one is present, otherwise the product version.
+ * @param defaultVersion - Version used when the environment has no build-version override.
+ * @returns The build version when one is present, otherwise the default version.
  */
-export function resolveDesktopBuildVersion(env: NodeJS.ProcessEnv, productVersion: string): string
+export function resolveDesktopBuildVersion(env: NodeJS.ProcessEnv, productVersion: string, defaultVersion?: string): string
 
 /**
  * Everything a build version carries before its date, including the trailing separator.

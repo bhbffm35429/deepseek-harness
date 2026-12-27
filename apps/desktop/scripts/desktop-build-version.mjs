@@ -24,6 +24,7 @@
  */
 
 import { parse } from 'semver'
+import { isDesktopWeeklyVersion, validateDesktopWeeklyVersion } from './desktop-weekly-version.mjs'
 
 /** Environment variable that carries the build version through one packaging and upload run. */
 export const DESKTOP_BUILD_VERSION_ENV = 'DSH_DESKTOP_BUILD_VERSION'
@@ -63,6 +64,7 @@ function requiredFields(product) {
  * @returns {string} The version as semver normalizes it, which is what the artifacts will carry.
  */
 export function validateDesktopBuildVersion(buildVersion, productVersion) {
+  if (isDesktopWeeklyVersion(buildVersion)) return validateDesktopWeeklyVersion(buildVersion)
   const build = parseVersion(buildVersion, 'build version')
   const product = parseVersion(productVersion, 'product version')
   if (build.version === product.version) return build.version
@@ -84,11 +86,12 @@ export function validateDesktopBuildVersion(buildVersion, productVersion) {
  * Resolve the version a build publishes.
  * @param {NodeJS.ProcessEnv} env - Packaging or upload environment.
  * @param {string} productVersion - Version the manifests declare.
- * @returns {string} The build version when one is present, otherwise the product version.
+ * @param {string} [defaultVersion] - Version used when the environment has no build-version override.
+ * @returns {string} The build version when one is present, otherwise the default version.
  */
-export function resolveDesktopBuildVersion(env, productVersion) {
+export function resolveDesktopBuildVersion(env, productVersion, defaultVersion = productVersion) {
   const buildVersion = env[DESKTOP_BUILD_VERSION_ENV]?.trim()
-  if (buildVersion === undefined || buildVersion === '') return productVersion
+  if (buildVersion === undefined || buildVersion === '') return defaultVersion
   return validateDesktopBuildVersion(buildVersion, productVersion)
 }
 

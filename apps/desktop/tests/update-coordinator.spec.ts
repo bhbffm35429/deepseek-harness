@@ -8,8 +8,9 @@ import { DesktopUpdatePreparationError } from '../src/update-error.ts'
 import { zh } from '../src/locale.ts'
 
 vi.mock('electron', () => ({ app: { isPackaged: false } }))
+const updaterModule = vi.hoisted(() => ({ reads: 0, autoUpdater: { autoDownload: true, autoInstallOnAppQuit: true } }))
 vi.mock('electron-updater', () => ({
-  default: { autoUpdater: { autoDownload: true, autoInstallOnAppQuit: true } },
+  default: { get autoUpdater() { updaterModule.reads += 1; return updaterModule.autoUpdater } },
 }))
 
 const { DesktopUpdateCoordinator } = await import('../src/update-coordinator.ts')
@@ -468,4 +469,20 @@ it('never touches the updater when this build ships without self-update', async 
   expect(f.downloadResult).not.toHaveBeenCalled()
   expect(persist).not.toHaveBeenCalled()
   expect(f.states).toEqual([])
+})
+
+it('does not resolve the electron-updater singleton when self-update is disabled', async () => {
+  updaterModule.reads = 0
+  const coordinator = new DesktopUpdateCoordinator(
+    state => state, async () => true, undefined, () => true, () => '26w52a',
+    undefined, 'stable', undefined, undefined, false,
+  )
+  try {
+    expect(coordinator.selfUpdateEnabled).toBe(false)
+    expect(await coordinator.check(true)).toEqual({ phase: 'idle' })
+    expect(coordinator.state).toEqual({ phase: 'idle' })
+  } finally {
+    coordinator.dispose()
+  }
+  expect(updaterModule.reads).toBe(0)
 })

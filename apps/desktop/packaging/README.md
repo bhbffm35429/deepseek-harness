@@ -44,6 +44,8 @@ Set `DSH_DESKTOP_PACKAGE_CACHE_DIR` to an absolute build-cache directory for reu
 
 ## Release versions
 
+**DSHs Desktop fork:** the desktop product version is the weekly `dshsVersion` field in `apps/desktop/package.json` (`YYwWW<revision>`, for example `26w52a`). The default local unsigned package command uses it for the artifact name, `app.asar` version, `app.getVersion()`, and installer file version. The dsh base version below remains the bundled runtime's release version; the semver build-version forms below describe upstream/CI build overrides and are separate from the weekly desktop product version.
+
 Before each Desktop packaging run, first confirm the complete version string with the current user. Check the selected deployment, dsh base version, retained release records, and published objects, then propose the exact version for approval. Do not start packaging until the user confirms that version; the deployment setting alone does not authorize a version choice.
 
 Record the current dsh version as the base. A production Desktop release uses that exact version, including any `alpha`, `beta`, or `rc` identifiers. A test release preserves the complete prerelease base and appends `.YYYYMMDD.index`; a stable base uses `-test.YYYYMMDD.index` instead.
