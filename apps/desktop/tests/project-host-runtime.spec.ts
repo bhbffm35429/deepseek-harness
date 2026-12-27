@@ -14,6 +14,7 @@ import {
   type ProjectHostContext,
 } from '../src/project-host-context.ts'
 import { resolveProjectLayout } from '../src/project-layout.ts'
+import { defaultProjectProfileName, projectProfileDirectory } from '../src/project-profiles.ts'
 
 function deferred(): { promise: Promise<void>; resolve(): void } {
   let resolve!: () => void
@@ -30,13 +31,15 @@ function contextFor(manifestPath: string): ProjectHostContext {
     createdAt: 0,
     updatedAt: 0,
   }
+  const profileName = defaultProjectProfileName(manifest.name)
   return {
     manifest,
     manifestPath: layout.manifestPath,
     layout,
     rootDir: layout.rootDir,
     dataDir: layout.dataDir,
-    profileDir: layout.profileDir,
+    profileName,
+    profileDir: projectProfileDirectory(layout, profileName),
     cwd: layout.rootDir,
     environment: {
       [PROJECT_HOST_HOME_ENV]: layout.dataDir,

@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, sep } from 'node:path'
+import { join, sep } from 'node:path'
 import { expect, it, onTestFinished } from 'vitest'
 import {
   PROJECT_DATA_DIRNAME,
@@ -22,7 +22,7 @@ it('derives every project data directory from the manifest location', () => {
     manifestPath,
     rootDir: root,
     dataDir: join(root, PROJECT_DATA_DIRNAME),
-    profileDir: join(root, PROJECT_DATA_DIRNAME, 'profiles', 'project'),
+    profilesDir: join(root, PROJECT_DATA_DIRNAME, 'profiles'),
     sessionsDir: join(root, PROJECT_DATA_DIRNAME, 'sessions'),
     storagesDir: join(root, PROJECT_DATA_DIRNAME, 'storages'),
     attachmentsDir: join(root, PROJECT_DATA_DIRNAME, 'attachments'),
@@ -81,9 +81,9 @@ it('follows a directory link and junction to the canonical root while keeping mi
   expect(canonical.sessionsDir).toBe(join(canonicalRoot, PROJECT_DATA_DIRNAME, 'sessions'))
   expect(isPathWithin(canonical.rootDir, canonical.sessionsDir)).toBe(true)
   expect(isPathWithin(link, canonical.rootDir)).toBe(false)
-  expect(dirname(canonical.profileDir)).toBe(join(canonicalRoot, PROJECT_DATA_DIRNAME, 'profiles'))
+  expect(canonical.profilesDir).toBe(join(canonicalRoot, PROJECT_DATA_DIRNAME, 'profiles'))
 
   const pending = await resolveCanonicalProjectLayout(join(link, 'future', PROJECT_MANIFEST_FILENAME))
   expect(pending.rootDir).toBe(join(canonicalRoot, 'future'))
-  expect(pending.profileDir).toBe(join(canonicalRoot, 'future', PROJECT_DATA_DIRNAME, 'profiles', 'project'))
+  expect(pending.profilesDir).toBe(join(canonicalRoot, 'future', PROJECT_DATA_DIRNAME, 'profiles'))
 })

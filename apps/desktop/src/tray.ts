@@ -12,6 +12,12 @@ export interface DesktopTrayOptions {
   readonly open: () => void
   /** Request quit through the same confirmation as every other quit entry. */
   readonly quit: () => void
+  /** Restart the current Host while leaving the window and application running. */
+  readonly hotReload: () => void
+  /** Whether a ready Host currently exists to restart. */
+  readonly canHotReload: () => boolean
+  /** Quit through the normal confirmation, then launch the application again. */
+  readonly quitAndRestart: () => void
 }
 
 /** Tray icon present for the whole run, not only while the window is hidden. */
@@ -32,8 +38,12 @@ export class DesktopTray {
     if (tray === undefined) return
     const { messages } = this.options.locale()
     tray.setToolTip(messages.aboutProduct)
+    const canHotReload = this.options.canHotReload()
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: messages.openApplication, click: () => { this.options.open() } },
+      { type: 'separator' },
+      { label: messages.hotReloadMenu, enabled: canHotReload, click: () => { this.options.hotReload() } },
+      { label: messages.quitAndRestartMenu, click: () => { this.options.quitAndRestart() } },
       { type: 'separator' },
       { label: messages.quitApplication, click: () => { this.options.quit() } },
     ]))

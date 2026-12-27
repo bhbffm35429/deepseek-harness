@@ -10,6 +10,7 @@ import {
   type ProjectManifest,
   type ProjectManifestError,
 } from './project-manifest.ts'
+import { projectProfileDirectory, resolveProjectProfileName } from './project-profiles.ts'
 
 /** Environment variable carrying the project's `<root>/.dsh` data directory. */
 export const PROJECT_HOST_HOME_ENV = 'DSHS_PROJECT_HOME'
@@ -43,7 +44,9 @@ export interface ProjectHostContext {
   readonly rootDir: string
   /** Canonical project data root (`<root>/.dsh`). */
   readonly dataDir: string
-  /** Project-owned Desktop profile directory. */
+  /** Selected project-owned profile name (one segment under `layout.profilesDir`). */
+  readonly profileName: string
+  /** Selected project-owned Desktop profile directory (`layout.profilesDir/<profileName>`). */
   readonly profileDir: string
   /** Host child working directory; always the project root. */
   readonly cwd: string
@@ -183,7 +186,7 @@ export async function resolveProjectHostContext(manifestPath: string): Promise<P
   const layout = await resolveCanonicalProjectLayout(absoluteManifest)
   for (const path of [
     layout.dataDir,
-    layout.profileDir,
+    layout.profilesDir,
     layout.sessionsDir,
     layout.storagesDir,
     layout.attachmentsDir,
@@ -191,13 +194,17 @@ export async function resolveProjectHostContext(manifestPath: string): Promise<P
   ]) {
     await requireContainedDataPath(layout, path)
   }
+  const profileName = await resolveProjectProfileName(layout, read.manifest.name)
+  const profileDir = projectProfileDirectory(layout, profileName)
+  await requireContainedDataPath(layout, profileDir)
   return {
     manifest: read.manifest,
     manifestPath: layout.manifestPath,
     layout,
     rootDir: layout.rootDir,
     dataDir: layout.dataDir,
-    profileDir: layout.profileDir,
+    profileName,
+    profileDir,
     cwd: layout.rootDir,
     environment: {
       [PROJECT_HOST_HOME_ENV]: layout.dataDir,

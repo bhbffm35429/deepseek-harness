@@ -7,6 +7,24 @@
     "type": "separator"
   },
   {
+    "id": "dsh-project-new",
+    "label": "New project",
+    "enabled": true
+  },
+  {
+    "id": "dsh-project-open",
+    "label": "Open Project…",
+    "enabled": true
+  },
+  {
+    "id": "dsh-project-profile",
+    "label": "Profile: —",
+    "enabled": false
+  },
+  {
+    "type": "separator"
+  },
+  {
     "id": "dsh-settings-open",
     "label": "Settings…",
     "enabled": false

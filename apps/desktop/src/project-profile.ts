@@ -71,10 +71,12 @@ export class ProjectProfileError extends HarnessError {
  */
 export async function ensureProjectProfile(context: ProjectHostContext): Promise<void> {
   const { layout } = context
+  const profileDir = context.profileDir
   try {
     for (const directory of [
       layout.dataDir,
-      layout.profileDir,
+      layout.profilesDir,
+      profileDir,
       layout.sessionsDir,
       layout.storagesDir,
       layout.attachmentsDir,
@@ -83,21 +85,21 @@ export async function ensureProjectProfile(context: ProjectHostContext): Promise
       await mkdir(directory, { recursive: true, mode: 0o700 })
     }
   } catch (error) {
-    throw new ProjectProfileError({ kind: 'initialization-failed', profileDir: layout.profileDir }, { cause: error })
+    throw new ProjectProfileError({ kind: 'initialization-failed', profileDir }, { cause: error })
   }
   try {
-    createPluginProfile(layout.profileDir)
+    createPluginProfile(profileDir)
   } catch (error) {
-    throw new ProjectProfileError({ kind: 'initialization-failed', profileDir: layout.profileDir }, { cause: error })
+    throw new ProjectProfileError({ kind: 'initialization-failed', profileDir }, { cause: error })
   }
   let bundles: readonly string[] | undefined
   try {
-    bundles = readProfileManifest('dsh', layout.profileDir).dsh?.profile?.bundles
+    bundles = readProfileManifest('dsh', profileDir).dsh?.profile?.bundles
   } catch (error) {
-    throw new ProjectProfileError({ kind: 'initialization-failed', profileDir: layout.profileDir }, { cause: error })
+    throw new ProjectProfileError({ kind: 'initialization-failed', profileDir }, { cause: error })
   }
   const missing = DESKTOP_BUNDLES.filter(bundle => !bundles?.includes(bundle))
   if (missing.length > 0) {
-    throw new ProjectProfileError({ kind: 'missing-bundles', profileDir: layout.profileDir, missing })
+    throw new ProjectProfileError({ kind: 'missing-bundles', profileDir, missing })
   }
 }

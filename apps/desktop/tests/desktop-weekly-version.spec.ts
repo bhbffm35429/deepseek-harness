@@ -17,7 +17,7 @@ const manifestPath = join(import.meta.dirname, '..', 'package.json')
 
 it('reads the DSHs weekly product version separately from the dsh runtime version', () => {
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version: string; dshsVersion: string }
-  expect(manifest.dshsVersion).toBe('26w52a')
+  expect(manifest.dshsVersion).toBe('26w52b')
   expect(manifest.version).not.toBe(manifest.dshsVersion)
   expect(readDesktopWeeklyVersion(manifestPath)).toBe(manifest.dshsVersion)
 })
@@ -46,14 +46,16 @@ it('accepts the weekly version as the default build version while keeping semver
 })
 
 it('uses the weekly version for packaged metadata and numeric Windows fields', () => {
+  const version = readDesktopWeeklyVersion(manifestPath)
+  const windowsVersion = desktopWeeklyWindowsVersion(version)
   const config = createElectronBuilderConfig({
     DSH_DESKTOP_APP_ID: 'com.example.weekly-version', DSH_DESKTOP_UNSIGNED: '1',
   }, 'win32', 'arm64')
-  expect(config.extraMetadata.version).toBe('26w52a')
-  expect(config.extraMetadata.shortVersion).toBe('26.0.0.5201')
-  expect(config.extraMetadata.shortVersionWindows).toBe('26.0.0.5201')
-  expect(config.buildVersion).toBe('26w52a')
-  expect(config.buildNumber).toBe('5201')
+  expect(config.extraMetadata.version).toBe(version)
+  expect(config.extraMetadata.shortVersion).toBe(windowsVersion.version)
+  expect(config.extraMetadata.shortVersionWindows).toBe(windowsVersion.version)
+  expect(config.buildVersion).toBe(version)
+  expect(config.buildNumber).toBe(windowsVersion.buildNumber)
   expect(config.artifactName).toBe('DSHs-${version}-${os}-${arch}-unsigned.${ext}')
 
   const metadata = { ...JSON.parse(readFileSync(manifestPath, 'utf8')) as object, ...config.extraMetadata }
@@ -63,8 +65,8 @@ it('uses the weekly version for packaged metadata and numeric Windows fields', (
     metadata: { value: metadata },
   })
   const appInfo = new AppInfo(packager, undefined)
-  expect(appInfo.version).toBe('26w52a')
-  expect(appInfo.shortVersion).toBe('26.0.0.5201')
-  expect(appInfo.shortVersionWindows).toBe('26.0.0.5201')
-  expect(appInfo.getVersionInWeirdWindowsForm()).toBe('26.0.0.5201')
+  expect(appInfo.version).toBe(version)
+  expect(appInfo.shortVersion).toBe(windowsVersion.version)
+  expect(appInfo.shortVersionWindows).toBe(windowsVersion.version)
+  expect(appInfo.getVersionInWeirdWindowsForm()).toBe(windowsVersion.version)
 })

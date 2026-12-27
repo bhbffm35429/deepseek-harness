@@ -11,9 +11,11 @@ import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
 import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
 import { WELCOME_IPC } from '../src/welcome-api.ts'
 import { PROJECT_WELCOME_IPC, type ProjectWelcomeBootstrap, type ProjectWelcomeView } from '../src/project-welcome-api.ts'
+import { PROJECT_PROFILES_IPC } from '../src/project-profiles-api.ts'
 import { PROJECT_OPEN_DEADLINE_MS } from '../src/project-operation-deadline.ts'
 import { initializeProject } from '../src/project-initializer.ts'
 import { readProjectManifest } from '../src/project-manifest.ts'
+import { defaultProjectProfileName, readProjectProfileSelection } from '../src/project-profiles.ts'
 import {
   PROJECT_HOST_HOME_ENV,
   PROJECT_HOST_NAME_ENV,
@@ -298,6 +300,7 @@ const harness = await vi.hoisted(async () => {
     dialog: { showOpenDialog: vi.fn(), showErrorBox: vi.fn(), showMessageBox: vi.fn() },
     openExternal: vi.fn(async () => {}),
     showItemInFolder: vi.fn(),
+    trashItem: vi.fn(async (path: string) => { rmSync(path, { recursive: true, force: true }) }),
     protocolHandle: vi.fn<(scheme: string, handler: (request: Request) => Response | Promise<Response>) => void>(),
     applyRelease: vi.fn(() => { preparing.resolve(); return prepared.promise }),
     disableAllPlugins: vi.fn(async () => {
@@ -372,7 +375,7 @@ vi.mock('electron', () => ({
   BrowserWindow: harness.FakeWindow,
   WebContentsView: harness.FakeView,
   dialog: harness.dialog,
-  shell: { openExternal: harness.openExternal, showItemInFolder: harness.showItemInFolder },
+  shell: { openExternal: harness.openExternal, showItemInFolder: harness.showItemInFolder, trashItem: harness.trashItem },
   nativeTheme: harness.nativeTheme,
   ipcMain: {
     on: harness.ipcOn,
@@ -533,6 +536,22 @@ function applicationMenuItems(): MenuItemConstructorOptions[] {
   const sender = harness.windows[0]!.webContents
   void harness.handlers.get(DESKTOP_IPC.windowsMenu)!({ sender, senderFrame: sender.mainFrame }, 'application', 0, 0)
   return harness.menu.mock.lastCall![0]
+}
+
+function projectMenuLabels(messages: Readonly<Record<'projectWelcomeNew' | 'projectMenuOpen' | 'profileMenuLabel', string>>): string[] {
+  return [
+    messages.projectWelcomeNew,
+    messages.projectMenuOpen,
+    formatDesktopMessage(messages.profileMenuLabel, { name: '—' }),
+    'separator',
+  ]
+}
+
+function trayContextMenuItems(): MenuItemConstructorOptions[] {
+  const call = [...harness.menu.mock.calls].reverse()
+    .find(([template]) => Array.isArray(template) && template.some(item => item.label === en.hotReloadMenu))
+  if (call === undefined) throw new Error('tray context menu missing')
+  return call[0]
 }
 
 beforeEach(() => {
@@ -969,7 +988,7 @@ describe('desktop main startup', () => {
     const menu = applicationMenuItems()
     const visible = menu.filter(item => item.visible !== false)
     expect(visible.map(item => item.role === 'quit' ? 'quit' : item.label ?? item.type)).toEqual([
-      messages.aboutMenu, 'separator', messages.settingsMenu, 'separator', messages.checkUpdatesMenu,
+      messages.aboutMenu, 'separator', ...projectMenuLabels(messages), messages.settingsMenu, 'separator', messages.checkUpdatesMenu,
       ...platform === 'linux' ? [] : [messages.cliCommandMenu],
       'separator', ...packaged ? [] : [messages.reloadPageMenu, messages.restartAppHostMenu],
       messages.toggleDevToolsMenu, 'separator',
@@ -1584,7 +1603,7 @@ describe('desktop main startup', () => {
     expect(() => handler(event, 'application', NaN, 34)).toThrow('invalid popup request')
     const application = handler(event, 'application', 48, 34)
     expect(harness.menu.buildFromTemplate.mock.lastCall![0].map(item => item.label ?? item.type)).toEqual([
-      '关于 DSHs Desktop', 'separator', '设置…', 'separator', '检查更新…', ...platform === 'win32' ? ['管理 dsh 命令…'] : [],
+      '关于 DSHs Desktop', 'separator', ...projectMenuLabels(zh), '设置…', 'separator', '检查更新…', ...platform === 'win32' ? ['管理 dsh 命令…'] : [],
       'separator', zh.toggleDevToolsMenu, 'separator', platform === 'win32' ? '退出' : '退出 DSHs Desktop',
     ])
     expect(harness.popup.mock.lastCall![0]).toMatchObject({ window, x: 48, y: 34 })
@@ -1649,7 +1668,7 @@ describe('desktop main startup', () => {
       [en.substitutionsMenu, [['showSubstitutions'], ['separator'], ['toggleSmartQuotes'], ['toggleSmartDashes'], ['toggleTextReplacement']]],
       [en.speechMenu, [['startSpeaking'], ['stopSpeaking']]]])
     const application = template[0]!.submenu as MenuItemConstructorOptions[]
-    expect(application.filter(item => item.visible !== false).map(describeItem)).toEqual(['about', 'separator', en.settingsMenu, 'separator', en.checkUpdatesMenu, en.cliCommandMenu, 'separator', 'toggleDevTools', 'separator', 'hide', 'hideOthers', 'unhide', 'separator', 'quit'])
+    expect(application.filter(item => item.visible !== false).map(describeItem)).toEqual(['about', 'separator', ...projectMenuLabels(en), en.settingsMenu, 'separator', en.checkUpdatesMenu, en.cliCommandMenu, 'separator', 'toggleDevTools', 'separator', 'hide', 'hideOthers', 'unhide', 'separator', 'quit'])
     expect(harness.menu.setApplicationMenu).toHaveBeenCalledOnce()
   })
 
@@ -1909,6 +1928,82 @@ describe('desktop main startup', () => {
     await harness.navigated.promise
     return harness.hosts[0]!
   }
+
+  it('restarts the global Host from the tray Hot Reload action without relaunching the app', async () => {
+    const host = await readyForUpdate()
+    const window = harness.windows[0]!
+    await window.shown.promise
+    await vi.advanceTimersByTimeAsync(0)
+    const hotReload = trayContextMenuItems().find(item => item.label === en.hotReloadMenu)
+    expect(hotReload?.enabled).toBe(true)
+    const nextStart = harness.nextHostStart()
+    const nextNavigation = harness.nextNavigation()
+    ;(hotReload!.click as () => void)()
+    await host.stopping.promise
+    host.exited.resolve()
+    await nextStart
+    expect(harness.hosts).toHaveLength(2)
+    expect(harness.hosts[1]!.profile).toBe(host.profile)
+    harness.hosts[1]!.ready.resolve()
+    await nextNavigation
+    expect(harness.windows).toEqual([window])
+    expect(window.isDestroyed()).toBe(false)
+    expect(harness.app.relaunch).not.toHaveBeenCalled()
+  })
+
+  it('relaunches the app after the tray Quit and Restart action finishes quitting cleanly', async () => {
+    const host = await readyForUpdate()
+    const window = harness.windows[0]!
+    await window.shown.promise
+    await vi.advanceTimersByTimeAsync(0)
+    const quitAndRestart = trayContextMenuItems().find(item => item.label === en.quitAndRestartMenu)
+    expect(quitAndRestart).toBeDefined()
+    ;(quitAndRestart!.click as () => void)()
+    await host.stopping.promise
+    host.exited.resolve()
+    await harness.quitCompleted.promise
+    expect(harness.app.relaunch).toHaveBeenCalledOnce()
+  })
+
+  it('does not relaunch when the user cancels a quit-and-restart confirmation', async () => {
+    const host = await readyForUpdate()
+    const window = harness.windows[0]!
+    await window.shown.promise
+    await vi.advanceTimersByTimeAsync(0)
+    host.inspectQuit.mockResolvedValueOnce({ activeTasks: true, scheduledTasks: false })
+    harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    const quitAndRestart = trayContextMenuItems().find(item => item.label === en.quitAndRestartMenu)
+    ;(quitAndRestart!.click as () => void)()
+    await vi.waitFor(() => { expect(harness.dialog.showMessageBox).toHaveBeenCalled() })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(host.stop).not.toHaveBeenCalled()
+    expect(harness.app.relaunch).not.toHaveBeenCalled()
+
+    host.inspectQuit.mockResolvedValueOnce({ activeTasks: false, scheduledTasks: false })
+    harness.app.quit()
+    await host.stopping.promise
+    host.exited.resolve()
+    await harness.quitCompleted.promise
+    expect(harness.app.relaunch).not.toHaveBeenCalled()
+  })
+
+  it('blocks the global Host before DSHs can upgrade a DSH NEXT v2 workspace store', async () => {
+    const home = join(harness.app.getPath('userData'), 'dsh-home')
+    mkdirSync(join(home, 'storages'), { recursive: true })
+    const store = join(home, 'storages', 'workspace.json')
+    writeFileSync(store, JSON.stringify({ unit: { name: 'workspace', version: 2 }, global: {}, tables: {} }))
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    await startDefaultDesktop()
+    await vi.waitFor(() => { expect(harness.dialog.showMessageBox).toHaveBeenCalled() })
+    expect(harness.hosts).toHaveLength(0)
+    const options = harness.dialog.showMessageBox.mock.lastCall!.at(-1) as MessageBoxOptions
+    expect(options.title).toBe(en.defaultHomeConflictTitle)
+    expect(options.message).toContain('workspace storage from version 2 to version 3')
+    expect(options.detail).toContain(store)
+    expect(JSON.parse(readFileSync(store, 'utf8'))).toMatchObject({ unit: { version: 2 } })
+    expect(harness.windows[0]!.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+  })
 
   it.each([
     ['win32', ['--updated'], true],
@@ -3874,7 +3969,7 @@ describe('project welcome', () => {
     const manifest = await readProjectManifest(manifestPath)
     expect(manifest.kind).toBe('ready')
     if (manifest.kind === 'ready') expect(manifest.manifest.name).toBe(basename(root))
-    expect(existsSync(join(root, '.dsh', 'profiles', 'project'))).toBe(true)
+    expect(existsSync(join(root, '.dsh', 'profiles', defaultProjectProfileName(basename(root))))).toBe(true)
     expect(projectProfile.ensure).toHaveBeenCalledOnce()
     harness.hosts[0]!.ready.resolve()
     await harness.navigated.promise
@@ -4026,6 +4121,147 @@ describe('project welcome', () => {
     await vi.advanceTimersByTimeAsync(0)
     return { context, host, window }
   }
+
+  it('exposes New Project and Open Project from the welcome Application menu', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    harness.dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] })
+    await import('../src/main.ts')
+    await harness.projectWelcomeLoaded.promise
+    const items = applicationMenuItems()
+    const newItem = items.find(item => item.id === 'dsh-project-new')
+    const openItem = items.find(item => item.id === 'dsh-project-open')
+    expect(newItem).toMatchObject({ label: en.projectWelcomeNew, enabled: true })
+    expect(openItem).toMatchObject({ label: en.projectMenuOpen, enabled: true })
+    ;(newItem!.click as () => void)()
+    await vi.waitFor(() => { expect(harness.dialog.showOpenDialog).toHaveBeenCalledTimes(1) })
+    expect(harness.dialog.showOpenDialog.mock.calls[0]![1]).toMatchObject({
+      title: en.projectWelcomeDialogNewTitle,
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    ;(openItem!.click as () => void)()
+    await vi.waitFor(() => { expect(harness.dialog.showOpenDialog).toHaveBeenCalledTimes(2) })
+    expect(harness.dialog.showOpenDialog.mock.calls[1]![1]).toMatchObject({ title: en.projectWelcomeDialogOpenTitle })
+  })
+
+  it('shows the active project profile and opens its profile window from the Application menu', async () => {
+    const { context, window } = await openProjectToWorkspace(tempRoot('profile-menu'), 'Profile Menu Project')
+    const items = applicationMenuItems()
+    expect(items.find(item => item.id === 'dsh-project-new')).toMatchObject({ enabled: true })
+    expect(items.find(item => item.id === 'dsh-project-open')).toMatchObject({ enabled: true })
+    const profileItem = items.find(item => item.id === 'dsh-project-profile')
+    expect(profileItem).toMatchObject({
+      label: formatDesktopMessage(en.profileMenuLabel, { name: context.profileName }),
+      enabled: true,
+    })
+    ;(profileItem!.click as () => void)()
+    await vi.waitFor(() => {
+      expect(harness.windows).toHaveLength(2)
+      expect(harness.windows[1]!.webContents.mainFrame.url).toContain('renderer/project-profiles.html')
+    })
+    const profileWindow = harness.windows[1]!
+    expect(profileWindow.options).toMatchObject({ modal: true, title: en.projectProfileWindowTitle })
+    const bootstrap = await Promise.resolve(harness.handlers.get(PROJECT_PROFILES_IPC.bootstrap)!({
+      sender: profileWindow.webContents, senderFrame: profileWindow.webContents.mainFrame,
+    })) as { view: { projectName: string; current: string; profiles: Array<{ name: string; current: boolean }> } }
+    expect(bootstrap.view).toEqual({
+      projectName: 'Profile Menu Project',
+      current: context.profileName,
+      profiles: [{ name: context.profileName, current: true }],
+    })
+    expect(window.isDestroyed()).toBe(false)
+  })
+
+  it('creates, switches, and trashes project profiles through the profile window', async () => {
+    const { context, host } = await openProjectToWorkspace(tempRoot('profile-actions'), 'Profile Ops Project')
+    const profileItem = applicationMenuItems().find(item => item.id === 'dsh-project-profile')
+    ;(profileItem!.click as () => void)()
+    await vi.waitFor(() => { expect(harness.windows).toHaveLength(2) })
+    const profileWindow = harness.windows[1]!
+    await vi.waitFor(() => {
+      expect(profileWindow.webContents.mainFrame.url).toContain('renderer/project-profiles.html')
+    })
+    const invokeProfile = (channel: string, ...args: unknown[]): Promise<unknown> => Promise.resolve(
+      harness.handlers.get(channel)!({
+        sender: profileWindow.webContents, senderFrame: profileWindow.webContents.mainFrame,
+      }, ...args),
+    )
+
+    projectProfile.ensure.mockImplementationOnce(async (value: unknown) => {
+      const profileDir = (value as { profileDir: string }).profileDir
+      mkdirSync(profileDir, { recursive: true })
+      writeFileSync(join(profileDir, 'package.json'), '{"name":"profile-op-created"}\n')
+    })
+    const created = await invokeProfile(PROJECT_PROFILES_IPC.create, 'Scratch_desktop') as {
+      current: string
+      profiles: Array<{ name: string; current: boolean }>
+    }
+    expect(created.current).toBe(context.profileName)
+    expect(created.profiles).toEqual(expect.arrayContaining([
+      { name: context.profileName, current: true },
+      { name: 'Scratch_desktop', current: false },
+    ]))
+    expect(existsSync(join(context.layout.profilesDir, 'Scratch_desktop', 'package.json'))).toBe(true)
+
+    const nextStart = harness.nextHostStart()
+    const nextNavigation = harness.nextNavigation()
+    await invokeProfile(PROJECT_PROFILES_IPC.activate, 'Scratch_desktop')
+    await host.stopping.promise
+    host.exited.resolve()
+    await nextStart
+    const switched = await resolveProjectHostContext(context.manifestPath)
+    expect(switched.profileName).toBe('Scratch_desktop')
+    expect(harness.hosts[1]!.profile).toBe(switched.profileDir)
+    expect(await readProjectProfileSelection(switched.layout)).toBe('Scratch_desktop')
+    harness.hosts[1]!.ready.resolve()
+    await nextNavigation
+    await vi.waitFor(() => {
+      expect(applicationMenuItems().find(item => item.id === 'dsh-project-profile')?.label)
+        .toBe(formatDesktopMessage(en.profileMenuLabel, { name: 'Scratch_desktop' }))
+    })
+
+    await expect(invokeProfile(PROJECT_PROFILES_IPC.remove, 'Scratch_desktop')).rejects.toThrow(en.projectProfileDeleteCurrent)
+    harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 0 })
+    const afterRemove = await invokeProfile(PROJECT_PROFILES_IPC.remove, context.profileName) as {
+      current: string
+      profiles: Array<{ name: string; current: boolean }>
+    }
+    expect(afterRemove.current).toBe('Scratch_desktop')
+    expect(afterRemove.profiles.map(profile => profile.name)).not.toContain(context.profileName)
+    expect(existsSync(context.profileDir)).toBe(false)
+    expect(harness.trashItem).toHaveBeenCalledWith(context.profileDir)
+  })
+
+  it('leaves the current project before running New Project from the Application menu', async () => {
+    const { host, window } = await openProjectToWorkspace(tempRoot('new-from-menu'), 'Menu New Project')
+    harness.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    const newItem = applicationMenuItems().find(item => item.id === 'dsh-project-new')
+    expect(newItem?.enabled).toBe(true)
+    ;(newItem!.click as () => void)()
+    await host.stopping.promise
+    host.exited.resolve()
+    await vi.waitFor(() => { expect(harness.dialog.showOpenDialog).toHaveBeenCalledOnce() })
+    expect(harness.dialog.showOpenDialog.mock.calls[0]![1]).toMatchObject({ title: en.projectWelcomeDialogNewTitle })
+    expect(window.webContents.mainFrame.url).toContain('renderer/project-welcome.html')
+  })
+
+  it('restarts only the project Host from the tray Hot Reload action', async () => {
+    const { context, host, window } = await openProjectToWorkspace(tempRoot('hot-reload'), 'Reload Project')
+    const hotReload = trayContextMenuItems().find(item => item.label === en.hotReloadMenu)
+    expect(hotReload?.enabled).toBe(true)
+    const nextStart = harness.nextHostStart()
+    const nextNavigation = harness.nextNavigation()
+    ;(hotReload!.click as () => void)()
+    await host.stopping.promise
+    host.exited.resolve()
+    await nextStart
+    expect(harness.hosts).toHaveLength(2)
+    const replacement = harness.hosts[1]!
+    expect(replacement.profile).toBe(context.profileDir)
+    replacement.ready.resolve()
+    await nextNavigation
+    expect(harness.windows).toEqual([window])
+    expect(window.isDestroyed()).toBe(false)
+  })
 
   it('closes a project from the application menu, clears Host state, and returns to the welcome page', async () => {
     const { context, host, window } = await openProjectToWorkspace(tempRoot('close'), 'Closable Project')
@@ -4274,7 +4510,7 @@ describe('project welcome', () => {
     writeFileSync(join(profile, 'cordis.patch.yml'), '- id: ui-theme\n  config:\n    preference: dark\n')
     harness.desktopProfilePath = profile
     const created = await createProjectFixture(tempRoot('theme'), 'Theme Project')
-    writeFileSync(join(created.layout.profileDir, 'cordis.patch.yml'),
+    writeFileSync(join((await resolveProjectHostContext(created.layout.manifestPath)).profileDir, 'cordis.patch.yml'),
       '- id: ui-theme\n  config:\n    preference: light\n')
     await import('../src/main.ts')
     await harness.projectWelcomeLoaded.promise

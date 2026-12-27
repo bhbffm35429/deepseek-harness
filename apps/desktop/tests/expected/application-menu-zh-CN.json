@@ -7,6 +7,24 @@
     "type": "separator"
   },
   {
+    "id": "dsh-project-new",
+    "label": "新建工程",
+    "enabled": true
+  },
+  {
+    "id": "dsh-project-open",
+    "label": "打开工程…",
+    "enabled": true
+  },
+  {
+    "id": "dsh-project-profile",
+    "label": "Profile：—",
+    "enabled": false
+  },
+  {
+    "type": "separator"
+  },
+  {
     "id": "dsh-settings-open",
     "label": "设置…",
     "enabled": false

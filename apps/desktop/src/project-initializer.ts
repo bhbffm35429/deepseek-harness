@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, open, rmdir, stat, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
-import { basename, dirname, resolve } from 'node:path'
+import { basename, resolve } from 'node:path'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { resolveProjectLayoutForRoot, type ProjectLayout } from './project-layout.ts'
@@ -15,6 +15,7 @@ import {
   type ProjectManifest,
   type ProjectNameIssue,
 } from './project-manifest.ts'
+import { defaultProjectProfileName, projectProfileDirectory } from './project-profiles.ts'
 
 /** Typed failure that prevents creating a new project; cleanup lists paths the attempt could not remove. */
 export type ProjectInitializationProblem =
@@ -222,10 +223,11 @@ export async function initializeProject(
   const createdDirectories: string[] = []
   let createdManifest = false
   try {
+    const defaultProfileDir = projectProfileDirectory(layout, defaultProjectProfileName(name.name))
     const directories = [
       layout.dataDir,
-      dirname(layout.profileDir),
-      layout.profileDir,
+      layout.profilesDir,
+      defaultProfileDir,
       layout.sessionsDir,
       layout.storagesDir,
       layout.attachmentsDir,

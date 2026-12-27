@@ -10,9 +10,11 @@ import {
 } from '../src/project-host-context.ts'
 import { resolveProjectLayout } from '../src/project-layout.ts'
 import { desktopPathsForProfile, resolveDesktopPaths } from '../src/paths.ts'
+import { defaultProjectProfileName, projectProfileDirectory } from '../src/project-profiles.ts'
 
 function projectContext(): ProjectHostContext {
   const layout = resolveProjectLayout(join(tmpdir(), 'dshs-profile-selection', 'project', 'dshs.project.json'))
+  const profileName = defaultProjectProfileName('Selection Project')
   return {
     manifest: {
       formatVersion: 1,
@@ -25,7 +27,8 @@ function projectContext(): ProjectHostContext {
     layout,
     rootDir: layout.rootDir,
     dataDir: layout.dataDir,
-    profileDir: layout.profileDir,
+    profileName,
+    profileDir: projectProfileDirectory(layout, profileName),
     cwd: layout.rootDir,
     environment: {
       [PROJECT_HOST_HOME_ENV]: layout.dataDir,
@@ -57,6 +60,6 @@ it('selects a project profile for startup and recovery, then returns to the glob
 })
 
 it('derives recovery lock paths for an explicitly located profile', () => {
-  const profileDir = join(tmpdir(), 'dshs-profile-selection', 'project', '.dsh', 'profiles', 'project')
+  const profileDir = join(tmpdir(), 'dshs-profile-selection', 'project', '.dsh', 'profiles', 'Selection Project_desktop')
   expect(desktopPathsForProfile(profileDir)).toEqual({ profile: profileDir, lock: join(profileDir, 'lock') })
 })

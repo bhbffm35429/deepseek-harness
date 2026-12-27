@@ -14,6 +14,7 @@ import {
 } from '../src/project-host-context.ts'
 import { initializeProject } from '../src/project-initializer.ts'
 import { isPathWithin } from '../src/project-layout.ts'
+import { defaultProjectProfileName } from '../src/project-profiles.ts'
 
 async function newProject(name = 'Integration Project'): Promise<{ base: string; root: string; manifestPath: string }> {
   const base = await mkdtemp(join(tmpdir(), 'dshs-project-context-'))
@@ -36,7 +37,8 @@ it('derives a canonical Host context with project cwd and environment from the m
   expect(context.manifest.name).toBe('Workspace Project')
   expect(context.cwd).toBe(root)
   expect(context.dataDir).toBe(join(root, '.dsh'))
-  expect(context.profileDir).toBe(join(root, '.dsh', 'profiles', 'project'))
+  expect(context.profileName).toBe(defaultProjectProfileName('Workspace Project'))
+  expect(context.profileDir).toBe(join(root, '.dsh', 'profiles', context.profileName))
   expect(context.layout.sessionsDir).toBe(join(root, '.dsh', 'sessions'))
   expect(context.layout.storagesDir).toBe(join(root, '.dsh', 'storages'))
   expect(context.layout.attachmentsDir).toBe(join(root, '.dsh', 'attachments'))
@@ -64,7 +66,7 @@ it('re-resolves the layout from the manifest path after the project directory mo
   const context = await resolveProjectHostContext(movedManifest)
   expect(context.rootDir).toBe(await realpath(movedRoot))
   expect(context.cwd).toBe(await realpath(movedRoot))
-  expect(context.profileDir).toBe(join(await realpath(movedRoot), '.dsh', 'profiles', 'project'))
+  expect(context.profileDir).toBe(join(await realpath(movedRoot), '.dsh', 'profiles', context.profileName))
   expect(context.environment[PROJECT_HOST_ROOT_ENV]).toBe(await realpath(movedRoot))
 })
 

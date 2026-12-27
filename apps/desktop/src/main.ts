@@ -7,7 +7,7 @@ import { DesktopUpdateSettings, type DesktopUpdateConfigVersion } from './update
 import { isDesktopUpdateChannel } from './settings-file.ts'
 import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
 import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
-import { access, readFile, writeFile } from 'node:fs/promises'
+import { access, lstat, readFile, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { adoptMovedAppImage, installLinuxAppImageEntry } from './linux-appimage-entry.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -34,6 +34,11 @@ import { DesktopProfileSelection } from './desktop-profile-selection.ts'
 import { ensureProjectProfile } from './project-profile.ts'
 import { resolveProjectHostContext, withoutProjectHostEnvironment, type ProjectHostContext } from './project-host-context.ts'
 import { resolveProjectLayoutForRoot } from './project-layout.ts'
+import {
+  checkProjectProfileName, listProjectProfileNames, projectProfileDirectory, writeProjectProfileSelection,
+} from './project-profiles.ts'
+import type { ProjectProfilesEntry, ProjectProfilesView } from './project-profiles-api.ts'
+import { openProjectProfilesWindow } from './project-profiles-window.ts'
 import { initializeProject } from './project-initializer.ts'
 import { PROJECT_MANIFEST_FILENAME } from './project-manifest.ts'
 import { RecentProjectsStore } from './project-recents.ts'
@@ -95,6 +100,7 @@ import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { hasLinuxTrayHost, hasLinuxTrayItem } from './linux-tray.ts'
 import { DesktopTray } from './tray.ts'
 import { DesktopBackgroundNotice } from './background-notice.ts'
+import { inspectSharedDshHome } from './shared-dsh-home.ts'
 
 let appImageWork = Promise.resolve()
 let canMoveImage = (): boolean => true
@@ -478,10 +484,14 @@ async function main(): Promise<void> {
     await ensureProjectProfile(project)
   }
   let quitting = false
+  /** A normal quit requested from the tray should also launch the app again after cleanup. */
+  let relaunchOnNextQuit = false
   let startup: Promise<void> | undefined
   let workspaceRecovery: Promise<void> | undefined
   let mainWindow: BrowserWindow | undefined
   let welcomeWindow: BrowserWindow | undefined
+  let projectProfilesWindow: BrowserWindow | undefined
+  let openingProjectProfilesWindow: Promise<void> | undefined
   /**
    * Apply one persisted or Host-reported theme preference and keep the Windows caption in step with it.
    * The welcome document follows Electron's `prefers-color-scheme`, which `nativeTheme.themeSource` drives.
@@ -772,6 +782,7 @@ async function main(): Promise<void> {
       // A project welcome start owns its Host failure and reports it in the welcome view.
       if (activeProjectOperation === undefined) reportFatal(state.failure, 'host')
     } else if (!shuttingDown) backendReady = state.phase === 'ready'
+    tray?.relabel()
   })
 
   const updateErrors = new WeakMap<DesktopUpdateState, Promise<void>>()
@@ -844,6 +855,33 @@ async function main(): Promise<void> {
   const startDefaultDesktop = (): Promise<void> => {
     startup ??= (async () => {
       await navigateMain(applicationUrl)
+      const compatibility = await inspectSharedDshHome(resolveDshHome())
+      if (compatibility.kind === 'incompatible') {
+        const { conflict } = compatibility
+        pendingGlobalSettings = false
+        projectWelcomeShown = true
+        await showProjectWelcome({ reload: true })
+        const message = formatDesktopMessage(locale.messages.defaultHomeConflictMessage, {
+          domain: conflict.domain,
+          found: conflict.found === undefined ? '?' : String(conflict.found),
+          expected: String(conflict.expected),
+          path: conflict.path,
+        })
+        const options = {
+          type: 'warning' as const,
+          title: locale.messages.defaultHomeConflictTitle,
+          message,
+          detail: formatDesktopMessage(locale.messages.defaultHomeConflictDetail, { path: conflict.path }),
+          buttons: [locale.messages.defaultHomeConflictDismiss],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        }
+        await (mainWindow === undefined || mainWindow.isDestroyed()
+          ? dialog.showMessageBox(options)
+          : dialog.showMessageBox(mainWindow, options))
+        return
+      }
       await backend.start(async () => {
         await Promise.all([prepareDesktopProfile(), prepareHostEnvironment()])
       })
@@ -1116,7 +1154,10 @@ async function main(): Promise<void> {
           await showProjectOperationFailure(active, describeProjectWelcomeError(error, locale.messages, manifestPath))
         }
       } finally {
-        if (activeProjectOperation === active) activeProjectOperation = undefined
+        if (activeProjectOperation === active) {
+          activeProjectOperation = undefined
+          refreshApplicationMenu()
+        }
         resolveDone()
       }
     })()
@@ -1334,6 +1375,114 @@ async function main(): Promise<void> {
   }
   /** Assigned after the shared quit confirmation exists; the application menu invokes it only while a project is open. */
   let closeProjectFromWorkspace: () => Promise<void> = () => Promise.resolve()
+
+  /** Snapshot of the active project's profile selection and discoverable profile directories. */
+  const projectProfilesView = async (): Promise<ProjectProfilesView> => {
+    const context = profileSelection.project
+    if (context === undefined) throw new Error('desktop project profiles: no project is open')
+    const names = await listProjectProfileNames(context.layout)
+    if (!names.includes(context.profileName)) names.push(context.profileName)
+    names.sort((left, right) => left.localeCompare(right))
+    const profiles: ProjectProfilesEntry[] = names.map(name => ({ name, current: name === context.profileName }))
+    return { projectName: context.manifest.name, current: context.profileName, profiles }
+  }
+
+  const createProjectProfileFromWindow = async (rawName: string): Promise<ProjectProfilesView> => {
+    const context = profileSelection.project
+    if (context === undefined) throw new Error('desktop project profiles: no project is open')
+    const checked = checkProjectProfileName(rawName)
+    if (checked.kind === 'invalid') throw new Error(locale.messages.projectProfileNameInvalid)
+    const directory = projectProfileDirectory(context.layout, checked.name)
+    let exists = true
+    try {
+      await access(directory)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      exists = false
+    }
+    if (exists) throw new Error(formatDesktopMessage(locale.messages.projectProfileNameExists, { name: checked.name }))
+    await ensureProjectProfile({ ...context, profileName: checked.name, profileDir: directory })
+    return await projectProfilesView()
+  }
+
+  const removeProjectProfileFromWindow = async (rawName: string): Promise<ProjectProfilesView> => {
+    const context = profileSelection.project
+    if (context === undefined) throw new Error('desktop project profiles: no project is open')
+    const checked = checkProjectProfileName(rawName)
+    if (checked.kind === 'invalid') throw new Error(locale.messages.projectProfileNameInvalid)
+    if (checked.name === context.profileName) throw new Error(locale.messages.projectProfileDeleteCurrent)
+    const directory = projectProfileDirectory(context.layout, checked.name)
+    let directoryExists = false
+    try {
+      directoryExists = (await lstat(directory)).isDirectory()
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    if (!directoryExists) throw new Error(locale.messages.projectProfileNotFound)
+    const options = {
+      type: 'warning' as const,
+      title: locale.messages.aboutProduct,
+      message: formatDesktopMessage(locale.messages.projectProfileDeleteTitle, { name: checked.name }),
+      detail: locale.messages.projectProfileDeleteDetail,
+      buttons: [locale.messages.projectProfileDeleteAction, locale.messages.cancel],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    }
+    const owner = projectProfilesWindow
+    const result = owner !== undefined && !owner.isDestroyed()
+      ? await dialog.showMessageBox(owner, options)
+      : await dialog.showMessageBox(options)
+    if (result.response !== 0) return await projectProfilesView()
+    await shell.trashItem(directory)
+    return await projectProfilesView()
+  }
+
+  const activateProjectProfileFromWindow = async (rawName: string): Promise<void> => {
+    const context = profileSelection.project
+    if (context === undefined) throw new Error('desktop project profiles: no project is open')
+    const checked = checkProjectProfileName(rawName)
+    if (checked.kind === 'invalid') throw new Error(locale.messages.projectProfileNameInvalid)
+    if (checked.name === context.profileName) return
+    const names = await listProjectProfileNames(context.layout)
+    if (!names.includes(checked.name)) throw new Error(locale.messages.projectProfileNotFound)
+    if (!canRestartCurrentHost()) throw new Error('desktop project profiles: the project is busy')
+    await writeProjectProfileSelection(context.layout, checked.name)
+    void restartCurrentHost()
+  }
+
+  const openProjectProfilesManager = async (): Promise<void> => {
+    if (profileSelection.project === undefined) return
+    if (projectProfilesWindow !== undefined && !projectProfilesWindow.isDestroyed()) {
+      projectProfilesWindow.show()
+      projectProfilesWindow.focus()
+      return
+    }
+    if (openingProjectProfilesWindow !== undefined) {
+      await openingProjectProfilesWindow
+      return
+    }
+    const opening = (async () => {
+      const window = await openProjectProfilesWindow({
+        parent: mainWindow,
+        locale,
+        view: projectProfilesView,
+        create: createProjectProfileFromWindow,
+        activate: activateProjectProfileFromWindow,
+        remove: removeProjectProfileFromWindow,
+      })
+      projectProfilesWindow = window
+      window.once('closed', () => {
+        if (projectProfilesWindow === window) projectProfilesWindow = undefined
+      })
+    })()
+    openingProjectProfilesWindow = opening
+    try {
+      await opening
+    } finally {
+      if (openingProjectProfilesWindow === opening) openingProjectProfilesWindow = undefined
+    }
+  }
 
   ipcMain.handle(PROJECT_WELCOME_IPC.bootstrap, (event) => {
     assertProjectWelcomeSender(event)
@@ -1955,15 +2104,55 @@ async function main(): Promise<void> {
       click: () => { void closeProjectFromWorkspace() },
     }]
   }
+  /** Leave an active project first, then run a New/Open Project picker from the Application menu. */
+  const leaveProjectForProjectPicker = async (action: () => Promise<void>): Promise<void> => {
+    if (enteredWorkspace) {
+      await closeProjectFromWorkspace()
+      if (profileSelection.project !== undefined || projectCleanupBlocked || projectWelcomeView.phase !== 'launcher') return
+    }
+    await action()
+  }
+  /** Project lifecycle commands at the top of the in-window Application menu. */
+  const projectWorkflowItems = (): MenuItemConstructorOptions[] => {
+    const messages = currentDesktopLocale().messages
+    const project = profileSelection.project
+    const baseEnabled = activeProjectOperation === undefined
+      && projectCloseRequest === undefined && projectTeardown === undefined
+      && !quitting && !shuttingDown && !updateInstallInProgress && !isMandatory()
+    const projectPickerEnabled = baseEnabled && (!enteredWorkspace || project !== undefined)
+    const workspaceEnabled = baseEnabled && enteredWorkspace && project !== undefined
+    return [
+      {
+        id: 'dsh-project-new',
+        label: messages.projectWelcomeNew,
+        enabled: projectPickerEnabled,
+        click: () => { void leaveProjectForProjectPicker(createProject) },
+      },
+      {
+        id: 'dsh-project-open',
+        label: messages.projectMenuOpen,
+        enabled: projectPickerEnabled,
+        click: () => { void leaveProjectForProjectPicker(chooseProjectFile) },
+      },
+      {
+        id: 'dsh-project-profile',
+        label: formatDesktopMessage(messages.profileMenuLabel, { name: project?.profileName ?? '—' }),
+        enabled: workspaceEnabled,
+        click: () => { void openProjectProfilesManager().catch((error: unknown) => { console.error(error) }) },
+      },
+      ...projectCloseMenuItems(),
+      { type: 'separator' },
+    ]
+  }
   const applicationItems = (): MenuItemConstructorOptions[] => [
     process.platform === 'win32' || process.platform === 'linux'
       ? { label: currentDesktopLocale().messages.aboutMenu,
         click: () => { void showAbout().catch((error: unknown) => { console.error(error) }) } }
       : { label: currentDesktopLocale().messages.aboutMenu, role: 'about' },
     { type: 'separator' },
+    ...projectWorkflowItems(),
     shortcuts.settingsMenuItem(currentDesktopLocale().messages.settingsMenu,
       enteredWorkspace && !isMandatory(), () => { focusPrimaryWindow() }),
-    ...projectCloseMenuItems(),
     { type: 'separator' },
     ...(updates.selfUpdateEnabled
       ? [{ label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } }]
@@ -2013,7 +2202,10 @@ async function main(): Promise<void> {
     // The tray is the way back to a hidden window; without it, relaunching the application still focuses it.
     try {
       tray = new DesktopTray({ iconPath: process.platform === 'linux' ? applicationIconPath : trayIconPath, locale: currentDesktopLocale,
-        open: () => { focusPrimaryWindow() }, quit: () => { app.quit() } })
+        open: () => { focusPrimaryWindow() }, quit: () => { app.quit() },
+        hotReload: () => { void restartCurrentHost().catch((error: unknown) => { console.error(error) }) },
+        canHotReload: () => canRestartCurrentHost(),
+        quitAndRestart: () => { relaunchOnNextQuit = true; app.quit() } })
     } catch (error) { console.warn('desktop tray: unavailable', error) }
   }
   if (process.platform === 'win32' || (process.platform === 'linux' && desktopSettings.linuxTrayEnabled && await hasLinuxTrayHost())) createDesktopTray()
@@ -2082,6 +2274,46 @@ async function main(): Promise<void> {
     }).finally(() => { if (projectCloseRequest === close) projectCloseRequest = undefined })
     projectCloseRequest = close
     return close
+  }
+
+  /** Whether the tray's Hot Reload action may restart a ready Host without competing with another operation. */
+  function canRestartCurrentHost(): boolean {
+    return backend.state.phase === 'ready'
+      && activeProjectOperation === undefined && projectCloseRequest === undefined && projectTeardown === undefined
+      && !quitting && !shuttingDown && !updateInstallInProgress && !isMandatory()
+  }
+
+  /**
+   * Restart the Host for the current project (using its selected profile) or for the global profile.
+   * A project keeps its window and returns through the ordinary project-open transition, so a failure still
+   * lands on the actionable welcome error view rather than a fatal process exit.
+   */
+  const restartCurrentHost = async (): Promise<void> => {
+    if (!canRestartCurrentHost()) return
+    const project = profileSelection.project
+    if (project === undefined) {
+      try {
+        await backend.stop()
+      } catch (error) {
+        reportFatal(error, 'host')
+        return
+      }
+      if (quitting || shuttingDown) return
+      clearProjectHostState()
+      await startDefaultDesktop().catch(() => undefined)
+      return
+    }
+    const manifestPath = project.manifestPath
+    const stopFailure = await stopProjectHost()
+    projectCleanupBlocked = stopFailure !== undefined
+    if (quitting || shuttingDown) return
+    if (stopFailure !== undefined) {
+      await showProjectWelcome({ view: projectStopFailureView('open', manifestPath, stopFailure), reload: true })
+      return
+    }
+    // The next project-open transition reads the persisted selection again and prepares that profile.
+    enteredWorkspace = false
+    beginProjectOperation('open', manifestPath)
   }
 
   if (process.platform === 'win32' || process.platform === 'linux') {
@@ -2426,6 +2658,8 @@ async function main(): Promise<void> {
   })
   if (process.platform !== 'win32') powerMonitor.on('shutdown', () => { sessionEnding = true })
   const finishQuit = (): void => {
+    const relaunchAfterCleanup = relaunchOnNextQuit
+    relaunchOnNextQuit = false
     quitting = true
     shuttingDown = true
     // Pending preparation must not delay the quit: stop() will wait only for the cancelled start to observe it.
@@ -2448,7 +2682,10 @@ async function main(): Promise<void> {
       platformView.dispose(),
       disposeFileDrag(),
     ].map(cleanup => cleanup.catch((error: unknown) => { console.error(error) })))
-      .then(() => { app.quit() })
+      .then(() => {
+        if (relaunchAfterCleanup) app.relaunch({ args: relaunchArguments(process.argv) })
+        app.quit()
+      })
   }
   app.on('before-quit', (event) => {
     if (shellInstallerOwnsQuit) {
@@ -2469,6 +2706,7 @@ async function main(): Promise<void> {
     void quitConfirmation.confirm().then((approved) => {
       if (quitting || shellInstallerOwnsQuit) return
       if (approved) { finishQuit(); return }
+      relaunchOnNextQuit = false
       // Keep a live Linux welcome window hidden or minimized when a tray quit is cancelled.
       if (process.platform === 'linux' && welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) return
       if (!enteredWorkspace && !recovery.active) {

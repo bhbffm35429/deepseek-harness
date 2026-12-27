@@ -2,7 +2,7 @@
   "name": "@deepseek-ai/dsh-desktop",
   "description": "DSHs Desktop: an independent Electron project-workspace shell built on the open-source DeepSeek Harness runtime",
   "version": "0.4.0-alpha.1",
-  "dshsVersion": "26w52a",
+  "dshsVersion": "26w52b",
   "private": true,
   "license": "MIT",
   "productName": "DSHs Desktop",

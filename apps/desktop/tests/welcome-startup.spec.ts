@@ -11,6 +11,7 @@ import type { WelcomeOperations } from '../src/welcome-api.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
 import { PROJECT_WELCOME_IPC } from '../src/project-welcome-api.ts'
 import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
 
 const state = vi.hoisted(() => ({
   appListeners: new Map<string, (...args: unknown[]) => void>(),
@@ -214,6 +215,7 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
   vi.stubEnv('DSH_DESKTOP_OPEN_DEVTOOLS', '0')
   vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', undefined)
   vi.stubEnv('DSH_DESKTOP_UPDATE_JOURNAL_DIR', undefined)
+  vi.stubEnv('DSH_HOME', join(process.cwd(), '.nonexistent-welcome-startup-dsh-home'))
   const reading = Promise.withResolvers<undefined>()
   const loading = Promise.withResolvers<undefined>()
   state.beforeRead.mockReturnValueOnce(reading.promise)

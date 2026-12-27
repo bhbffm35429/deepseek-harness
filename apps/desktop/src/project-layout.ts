@@ -15,8 +15,8 @@ export interface ProjectLayout {
   readonly rootDir: string
   /** `<root>/.dsh`: the project's DSH data root. */
   readonly dataDir: string
-  /** `<root>/.dsh/profiles/project`: the project-owned profile directory. */
-  readonly profileDir: string
+  /** `<root>/.dsh/profiles`: project-owned DSH profile directories. */
+  readonly profilesDir: string
   /** `<root>/.dsh/sessions`: Session log root. */
   readonly sessionsDir: string
   /** `<root>/.dsh/storages`: JSON storage root. */
@@ -46,7 +46,7 @@ function layoutAt(rootDir: string, manifestPath: string): ProjectLayout {
     manifestPath,
     rootDir,
     dataDir,
-    profileDir: join(dataDir, 'profiles', 'project'),
+    profilesDir: join(dataDir, 'profiles'),
     sessionsDir: join(dataDir, 'sessions'),
     storagesDir: join(dataDir, 'storages'),
     attachmentsDir: join(dataDir, 'attachments'),

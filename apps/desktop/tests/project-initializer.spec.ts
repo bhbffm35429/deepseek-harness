@@ -60,8 +60,8 @@ it('creates the directory skeleton and a canonical manifest for an empty directo
 
   expect(await names(root)).toEqual([PROJECT_DATA_DIRNAME, PROJECT_MANIFEST_FILENAME].sort())
   expect(await names(result.layout.dataDir)).toEqual(['attachments', 'profiles', 'sessions', 'skills', 'storages'])
-  expect(await names(join(result.layout.dataDir, 'profiles'))).toEqual(['project'])
-  expect(await names(result.layout.profileDir)).toEqual([])
+  expect(await names(result.layout.profilesDir)).toEqual(['My Project_desktop'])
+  expect(await names(join(result.layout.profilesDir, 'My Project_desktop'))).toEqual([])
   expect(await names(result.layout.sessionsDir)).toEqual([])
   expect(await names(result.layout.storagesDir)).toEqual([])
   expect(await names(result.layout.attachmentsDir)).toEqual([])
